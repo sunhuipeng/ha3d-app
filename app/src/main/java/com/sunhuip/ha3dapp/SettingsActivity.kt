@@ -7,7 +7,7 @@
  *   · 外网地址：单个，手动输入
  *   · 家里 WiFi：名称列表（逗号分隔），用于自动判断在家/外出；可一键读取当前 WiFi
  *   · 网络模式：自动（读 WiFi）/ 强制在家 / 强制外出
- *   · 不做网络探测：在家用选中的内网地址，外出用外网地址，失败走离线副本/错误页
+ *   · 不做网络探测：在家用选中的内网地址，外出用外网地址，失败显示「网络断开连接」错误页
  */
 package com.sunhuip.ha3dapp
 
@@ -136,7 +136,7 @@ class SettingsActivity : Activity() {
             textSize = 12f; setTextColor(Color.rgb(150, 160, 175))
             text = "说明：连家里 WiFi 时用「使用地址」里选中的内网地址；\n" +
                 "不在家时用「外网地址」（没填外网则仍用内网地址）。切 WiFi 自动切换内外网。\n" +
-                "地址连不上不做探测，直接走离线缓存副本或错误页。\n" +
+                "启动时连不上会显示「网络断开连接」错误页；页面已加载后断网由页面自身重连兜底，原生不弹错误页。\n" +
                 "自动模式读 WiFi 名称需要定位权限，读不到时默认按在家处理。"
             setPadding(0, (14 * d).toInt(), 0, 0)
         }
@@ -163,7 +163,7 @@ class SettingsActivity : Activity() {
             text = "运行诊断\n${Shell.diagText()}\n${NetEnv.describe(this@SettingsActivity)}"
         }
 
-        val btnClearCache = Button(this).apply { text = "清除离线缓存"; textSize = 13f }
+        val btnClearCache = Button(this).apply { text = "清除资源缓存"; textSize = 13f }
         btnClearCache.setOnClickListener {
             WebCache.clear(this)
             diag.text = "运行诊断\n${Shell.diagText()}\n${NetEnv.describe(this@SettingsActivity)}"

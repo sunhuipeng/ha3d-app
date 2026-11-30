@@ -20,8 +20,8 @@ class App : Application() {
            具体位置在 Shell.warmUp()/ensure() 里（见 Shell.applyRendererPolicy）。 */
         Shell.init(this)
 
-        /* 预取只写磁盘、不占内存优先路径：正常加载永远走网络（保证前端改动即时生效），
-           副本只用于主框架加载失败时的回退。 */
-        WebCache.prefetchAsync(this)
+        /* 启动即核对缓存代：服务端热升级后旧代资源缓存整体作废（只做版本核对，
+           不做离线副本预取 —— 断网时直接显示「网络断开连接」错误页）。 */
+        WebCache.refreshVersionAsync(this)
     }
 }

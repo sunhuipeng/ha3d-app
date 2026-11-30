@@ -51,11 +51,4 @@ object Config {
      * 展示设备建议 false：宁可占着内存也别让屏幕上的界面被拆掉重建。
      */
     const val RELEASE_WEBVIEW_ON_PRESSURE = false
-
-    /**
-     * 离线回退：主框架加载失败时，用上次成功抓到的 HTML + 本地 js/css 副本重建页面。
-     * 页面能起来，由它自己显示「连不上 HA / 正在重连」，比甩原生错误页有用。
-     * 没有完整副本时（从没成功加载过）仍走原生错误页。
-     */
-    const val OFFLINE_FALLBACK = true
 }

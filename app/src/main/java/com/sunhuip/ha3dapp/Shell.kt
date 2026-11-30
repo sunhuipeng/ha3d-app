@@ -55,8 +55,14 @@ object Shell {
     var currentBase: String? = null
         private set
 
-    /** 是否正显示「离线回退副本」：网络恢复后自动重载一次 */
-    private var offlineShown = false
+    /**
+     * 本次进程里是否成功渲染过页面（主框架 onPageFinished 且 url 是 http）。
+     * 断网策略的分水岭（用户 2026-11-30 定稿）：
+     *   false = 启动阶段，主框架加载失败 → 显示「网络断开连接」错误页 + 网络恢复自动重载；
+     *   true  = 页面已经渲染好了，加载失败**什么都不做**——home 项目自身有断网兜底
+     *           和断网重试，原生不弹错误页、不打扰。
+     */
+    private var everRendered = false
 
     /** 上次按 SSID 判定的环境（null=还没判定过），用于 WiFi 切换时检测内外网变化 */
     private var lastInHome: Boolean? = null
@@ -239,11 +245,13 @@ object Shell {
         hostRef = null
     }
 
-    /** 真释放（内存极紧时兜底）：销毁后下次 ensure() 会重建 */
+    /** 真释放（内存极紧时兜底）：销毁后下次 ensure() 会重建。
+     *  渲染过的页面随实例一起没了，断网分水岭回到「启动阶段」。 */
     fun release() {
         detach()
         try { web?.destroy() } catch (_: Throwable) { }
         web = null
+        everRendered = false
     }
 
     /** 老容器可能忽略 settings 里的缩放开关，这里再压一道（不影响页面内 canvas 手势） */
@@ -270,10 +278,8 @@ object Shell {
 
     /**
      * 加载当前环境对应的入口地址。与当前一致时不重载（避免打断正在看的页面）；
-     * force = true 时（点「重试」）无条件重载。连不上不探测，直接走离线副本/错误页。
-     * 注意：**不在这里清 offlineShown** —— 离线副本显示中进设置页再返回 / 网络事件
-     * 都会走本方法，顶部清掉会让 scheduleRecheck 永远提前 return，网络恢复就不再
-     * 自动重载了。离开离线态的唯一时机是真正发起导航（navigateTo）。
+     * force = true 时（点「重试」）无条件重载。连不上不探测：启动阶段出错误页，
+     * 已渲染过则回到上一页交给页面自身兜底（见 onMainFrameFailed）。
      */
     fun loadConfigured(force: Boolean = false) {
         recheckPending = false
@@ -297,29 +303,22 @@ object Shell {
     /**
      * 真正发起一次导航：预置登录 cookie + loadUrl，并同步 currentBase。
      * 所有地址切换（首屏、WiFi 切换、网络恢复）都走这里，保证 cookie 按新 origin 重种。
-     * 离开离线副本态的唯一时机也在这里（见 loadConfigured 注释）。
      */
     private fun navigateTo(url: String) {
         currentBase = url
-        offlineShown = false
         /* 首屏 document 导航带不了 header，靠预置的 cookie 让服务端 guard 直接放行 */
         seedAuthCookie(url)
         web?.loadUrl(url)
     }
 
-    /** 网络恢复后的防抖重试：错误页态 / 离线页态才重载，正常显示中不打扰 */
+    /** 网络恢复后的防抖重试：只在错误页态重载，正常显示 / 加载失败态都不打扰 */
     private fun scheduleRecheck() {
         if (recheckPending) return
-        if (currentBase != null && !offlineShown) return
+        if (currentBase != null) return
         recheckPending = true
         main.postDelayed({
-            if (recheckPending) {
-                val t = currentBase
-                if (t != null && offlineShown) {
-                    navigateTo(t)            // 离线副本 → 网络恢复，重拉一次（统一走 navigateTo）
-                } else {
-                    loadConfigured(force = true)
-                }
+            if (recheckPending && currentBase == null) {
+                loadConfigured(force = true)
             }
             recheckPending = false
         }, Config.RECHECK_DEBOUNCE_MS)
@@ -329,7 +328,7 @@ object Shell {
      * 网络事件（WiFi 连上 / 切到另一网络）统一入口。
      * 两件事：
      *   1. 若「在家/外出」判定因 WiFi 切换而变了 → 无条件重载到新环境对应地址（用户要求）。
-     *   2. 否则走原网络恢复逻辑：只在错误页 / 离线页态才重试，正常显示中不打扰。
+     *   2. 否则走网络恢复逻辑：只在错误页态才重试，正常显示中不打扰。
      *
      * 判定放在 postDelayed 里做，是为了避开网络刚连上时 SSID 还没就绪的瞬间；
      * 同时延迟也充当防抖——WiFi 切换常伴多次 onAvailable，只处理最后一次。
@@ -361,56 +360,34 @@ object Shell {
         }
     }
 
-    /* ---------------- 失败处理：离线回退 → 原生错误页 ---------------- */
+    /* ---------------- 失败处理：启动出错误页，已渲染则完全不介入 ---------------- */
 
     /**
      * 主框架加载失败统一入口。
      * 只认 failingUrl == currentBase，子资源失败不打扰页面；同一失败的两次回调
      * （新旧两个重载）后到的会被这层比较挡掉，不会重复弹页。
-     * 不做任何探测：直接走离线副本 → 原生错误页。
+     * 不做任何网络探测。断网策略（用户 2026-11-30 定稿）：
+     *   · 启动阶段（从没渲染出页面）→ 显示「网络断开连接」错误页，网络恢复自动重载；
+     *   · 已渲染过 → **什么都不做**：home 项目自身有断网兜底和断网重试，
+     *     原生不弹错误页、不回退页面、不重载。
      */
     private fun onMainFrameFailed(failingUrl: String?, description: String?) {
         val base = currentBase ?: return
         if (failingUrl == null || failingUrl != base) return
-        fallbackToOfflineOrError(base, description)
-    }
-
-    /** 主框架失败的最终兜底：离线副本 → 原生错误页 */
-    private fun fallbackToOfflineOrError(base: String, description: String?) {
-        /* 优先回退到「上次成功抓到的 HTML + 本地 js/css 副本」：
-           页面能起来，由它自己显示「连不上 HA / 正在重连」，比甩原生错误页有用得多。
-           没有完整副本（从没成功加载过）时，老老实实出原生错误页。 */
-        if (Config.OFFLINE_FALLBACK && tryRestoreOffline(base)) return
-        showErrorPage("无法连接 $base（${description ?: "网络错误"}）")
-    }
-
-    /**
-     * 用磁盘副本重建页面；返回 false 表示没有可用副本。
-     * 副本按「服务器」分开存（WebCache 里就是按 origin 分目录的）：
-     * 只有这台服务器自己成功加载过才有副本，绝不拿 A 服务器的页面去顶 B 服务器 ——
-     * 那样 HTML 引用的 js 在 B 上根本不存在，表现就是一片白。
-     */
-    private fun tryRestoreOffline(base: String): Boolean {
-        val html = WebCache.readHtml(app, base) ?: return false
-        if (!WebCache.hasAssets(app, base)) return false
-        val v = web ?: return false
-        offlineShown = true
-        currentBase = base          // 保留入口，网络恢复时据此重载
-        v.loadDataWithBaseURL(base, html, "text/html", "utf-8", null)
-        return true
+        if (everRendered) return          // 页面在，交给 home 自身的断网兜底
+        showErrorPage(description)
     }
 
     /** 原生错误页：点「重试」调回原生按当前配置重载；「服务器设置」进设置页改地址 */
-    private fun showErrorPage(reason: String) {
+    private fun showErrorPage(reason: String?) {
         currentBase = null
-        offlineShown = false
         val html = """
             <html><head><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
             <style>body{font-family:sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;margin:0;background:#eef1f4;color:#1f3f68;}
             p{margin:8px 0;color:#6b7c93}button{margin-top:18px;padding:12px 36px;border:0;border-radius:999px;font-size:16px}
             .retry{background:#2f6fed;color:#fff}.cfg{background:#fff;color:#2f6fed;border:1px solid #c9d7ea}</style></head>
-            <body><div style="text-align:center"><div style="font-size:56px">🔌</div>
-            <h2>暂时连不上服务</h2><p>$reason</p></div>
+            <body><div style="text-align:center"><div style="font-size:56px">📶</div>
+            <h2>网络断开连接</h2><p>无法连接 $reason</p></div>
             <button class="retry" onclick="AppShell.retry()">重试</button>
             <button class="cfg" onclick="AppShell.openSettings()">服务器设置</button></body></html>
         """.trimIndent()
@@ -424,11 +401,14 @@ object Shell {
         override fun onPageFinished(view: WebView?, url: String?) {
             if (view == null) return
             injectSafeTop(view)
-            if (Shell.offlineShown) injectOfflineBanner(view)
-            /* 页面加载完成后刷一次 HTML 副本（节流在 WebCache 里按 origin 做），保证回退副本尽量新。
-               传 currentBase 而不是让 WebCache 猜：外网时当前服务是 jmglink，写死内网地址就永远
-               只会给内网建副本，外网离线回退必然失败。 */
-            WebCache.prefetchAsync(Shell.app, Shell.currentBase ?: url)
+            /* 主框架成功落地：标记「已渲染过」。错误页（loadDataWithBaseURL，url 非 http）
+               不会走到这里，所以启动失败后的重载成功会正确翻转这个标记。 */
+            if (url != null && url.startsWith("http")) {
+                everRendered = true
+            }
+            /* 页面加载完成后核对一次缓存代（服务端实时读版本，开销极小），
+               发版后旧代资源缓存整体作废，不会出现「新前端配旧 js」。 */
+            WebCache.refreshVersionAsync(Shell.app, Shell.currentBase ?: url)
         }
 
         override fun shouldInterceptRequest(
@@ -620,7 +600,7 @@ object Shell {
         }
     }
 
-    /* ---------------- 原生桥（错误页 / 离线提示条 / 页面内设置入口用） ---------------- */
+    /* ---------------- 原生桥（错误页 / 页面内设置入口用） ---------------- */
 
     /* 必须是可被反射访问到的类型：WebView 通过反射调用 @JavascriptInterface 方法，
        嵌套成 private class 在部分实现上会 IllegalAccessException。 */
@@ -662,7 +642,7 @@ object Shell {
         }
     }
 
-    /* ---------------- 安全区 / 离线提示 ---------------- */
+    /* ---------------- 安全区注入 ---------------- */
 
     private fun statusBarHeight(): Int {
         val id = app.resources.getIdentifier("status_bar_height", "dimen", "android")
@@ -678,27 +658,6 @@ object Shell {
         val v = if (cssPx == cssPx.toLong().toFloat()) cssPx.toLong().toString() else cssPx.toString()
         view.evaluateJavascript(
             "document.documentElement.style.setProperty('--safe-top','${v}px');", null,
-        )
-    }
-
-    /** 离线副本上的提示条：不改页面结构，加载后浮一层，可点重连 */
-    private fun injectOfflineBanner(view: WebView) {
-        view.evaluateJavascript(
-            """
-            (function(){
-              if (document.getElementById('__shell_offline')) return;
-              var d = document.createElement('div');
-              d.id = '__shell_offline';
-              d.style.cssText = 'position:fixed;left:0;right:0;top:0;z-index:2147483000;' +
-                'padding:8px 12px;font:13px/1.4 -apple-system,system-ui,sans-serif;text-align:center;' +
-                'background:#fff4e5;color:#8a5300;box-shadow:0 1px 4px rgba(0,0,0,.12)';
-              d.innerHTML = '离线模式：显示上次缓存的界面' +
-                '<a href="javascript:void(0)" onclick="AppShell.retry()" ' +
-                'style="color:#2f6fed;font-weight:600;text-decoration:none;margin-left:8px">重新连接</a>';
-              document.body.appendChild(d);
-            })();
-            """.trimIndent(),
-            null,
         )
     }
 
@@ -743,15 +702,14 @@ object Shell {
             appendLine("渲染优先级：$prio")
             appendLine("缓存代：${Prefs.appVersion(app) ?: "boot"}")
             val base = currentBase ?: Prefs.local(app)
-            /* 资源副本分开展示：HTML 有但资源 0 个 = 只存了页面没存代码，
-               这种状态离线回退会故意拒绝（没有 js 的回退是白屏），一眼能看出来 */
+            /* 资源缓存统计：只统计「自带版本」的 js/css/woff/glb 磁盘副本 */
             val (n, bytes) = WebCache.assetStats(app, base)
             val size = when {
                 bytes >= 1024 * 1024 -> String.format(java.util.Locale.US, "%.1f MB", bytes / 1024f / 1024f)
                 bytes > 0 -> String.format(java.util.Locale.US, "%.0f KB", bytes / 1024f)
                 else -> "0"
             }
-            appendLine("离线副本：${if (WebCache.hasHtml(app, base)) "有" else "无"}，资源 $n 个 / $size")
+            appendLine("资源缓存：$n 个 / $size")
         }.trim()
     }
 }

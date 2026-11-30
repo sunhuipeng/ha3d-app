@@ -1,9 +1,9 @@
 /*
- * WebCache.kt — 壳层离线缓存（叠在服务端三级缓存之上的一层「App 私有目录副本」）。
+ * WebCache.kt — 壳层资源缓存（叠在服务端三级缓存之上的一层「App 私有目录副本」）。
  *
- * 为什么需要：服务端的静态策略（?v= immutable / ETag 304 / HTML no-store）依赖 WebView
- * 自己的 HTTP 缓存，而那份缓存在低端机上会被系统按配额清掉；更要紧的是 HTML 是
- * no-store，断网 / 服务器不可达时连页面都进不去，只能甩原生错误页。
+ * 定位：只做**资源**缓存，让带版本的 js/css/字体/GLB 二次加载秒出、少走网络；
+ * 不做离线展示 —— 主文档是 no-store 且必须走网络，彻底断网时主框架加载失败，
+ * 由 Shell 直接显示「网络断开连接」错误页。
  *
  * ── 缓存依据（三层，都不看文件时间）
  *   1. 应用版本号 = 服务端根 package.json 的 version（GET /api/version 实时读）
@@ -30,13 +30,12 @@
  *   GLB（2026-11-19 起纳入）：home 服务端已全面版本化 —— 插件 GLB 拼
  *     plugin.json version、家具包 GLB 拼 item.json version、内置 GLB 拼
  *     package.json version（?v= → immutable）。所以 query 带 v= 的 GLB 也按
- *     「自带版本」缓存：断网也能加载出 3D 模型，版本一变 URL 就变不会命中旧文件。
+ *     「自带版本」缓存：二次加载免下载，版本一变 URL 就变不会命中旧文件。
  *     代价是落盘体积（每个模型几 MB），由版本代切换时整体清理来兜底。
  *
  * ── 填充时机
- *   两条路都会写盘，命中只要求「这个 URL 曾经成功加载过」：
- *   · 正常加载：拦截返回 null 交给 WebView 抓，同时排一次后台落盘（首次加载不多等）
- *   · 启动预取：Application 起来就先抓入口 HTML（只写盘、不参与命中优先路径）
+ *   正常加载：拦截返回 null 交给 WebView 抓，同时排一次后台落盘（首次加载不多等）。
+ *   版本核对：Application 启动 + 每次页面加载完成，问 /api/version 换缓存代。
  */
 package com.sunhuip.ha3dapp
 
@@ -73,12 +72,6 @@ object WebCache {
         Thread(r, "ha3d-webcache").apply { isDaemon = true }
     }
 
-    /** 预取节流（onPageFinished 会反复触发，别每次都抓一遍）。
-     *  按 origin 记：切内网/外网时 originKey 变了要立刻给新服务器建副本，不能被旧站的 5 分钟挡掉。 */
-    private var lastPrefetchAt = 0L
-    private var lastPrefetchKey = ""
-    private const val PREFETCH_MIN_GAP_MS = 5 * 60 * 1000L
-
     /** 当前缓存代（服务端版本号）；Prefs 里有旧值就先用，冷启动零等待 */
     private var version: String? = null
 
@@ -107,10 +100,6 @@ object WebCache {
         val origin = originOf(raw ?: return null) ?: return null
         return origin.replace(Regex("[^A-Za-z0-9._-]"), "_").take(80)
     }
-
-    /** 入口 HTML 副本（每代、每服务器一份） */
-    private fun htmlFile(ctx: Context, originKey: String): File =
-        File(dirOf(ctx, originKey), "__index.html")
 
     /**
      * URL → 扁平文件名，query 一起编码：
@@ -198,12 +187,8 @@ object WebCache {
 
     /**
      * 抓 url 写到 f；先写 .tmp 再改名，避免读到半截文件。
-     *
-     * @param withAuth 是否带原生 token。入口 HTML 必须带：服务端启用登录门禁后，
-     *   裸请求 /index.html 会被 302 到 /login.html，存下来的「离线副本」就变成登录页了。
-     * @param requireOk 是否把 302 后的最终 URL 当失败（登录页不能当页面副本存）。
      */
-    private fun fetchToFile(url: String, f: File, withAuth: Boolean = false): Boolean {
+    private fun fetchToFile(url: String, f: File): Boolean {
         var conn: HttpURLConnection? = null
         try {
             conn = (URL(url).openConnection() as HttpURLConnection).apply {
@@ -211,11 +196,8 @@ object WebCache {
                 readTimeout = 6000
                 instanceFollowRedirects = true
                 setRequestProperty("Accept-Encoding", "identity")   // 落盘存原文，别存 gzip 体
-                if (withAuth) Prefs.authToken(Shell.app)?.let { setRequestProperty("X-HA3D-Token", it) }
             }
             if (conn.responseCode != 200) return false
-            /* 被重定向到登录页 = 没拿到真正的页面副本，宁可不存（让诊断继续显示「无」） */
-            if (withAuth && conn.url?.path?.endsWith("/login.html") == true) return false
             f.parentFile?.mkdirs()
             val tmp = File(f.path + ".tmp")
             conn.inputStream.use { input -> FileOutputStream(tmp).use { input.copyTo(it) } }
@@ -303,90 +285,22 @@ object WebCache {
         }
     } catch (_: Throwable) { null }
 
-    /* ---------------- 入口 HTML 副本（按服务器分开存） ---------------- */
-
     /**
-     * 预取「当前实际连接的那台服务器」的入口 HTML（按 origin 独立节流）。
-     * 只写盘，不参与命中优先路径 —— 正常加载永远走网络（保证改动即时生效），
-     * 副本只在主框架加载失败时用来重建页面。
-     *
-     * @param base 当前 Shell.currentBase（在家=内网、外出=外网）。
-     *   **不能写死 Prefs.local()**：那只是内网地址，外网时给它建副本毫无意义，
-     *   外网 origin 就永远没有 HTML 副本 → 断网无法离线回退（「外网无副本」根因）。
-     */
-    fun prefetchAsync(ctx: Context, base: String? = null) {
-        val url = try {
-            (base ?: Prefs.local(ctx)).takeIf { it.startsWith("http") } ?: return
-        } catch (_: Throwable) { return }
-        val originKey = originKeyOf(url) ?: return
-
-        /* 版本核对不节流（每次页面加载完成都问一次，服务端实时读文件、开销极小）；
-           HTML 落盘才按 origin 节流：切服务器时 key 变了，立刻给新站建副本。 */
-        refreshVersionAsync(ctx, url)
-        val now = System.currentTimeMillis()
-        if (originKey == lastPrefetchKey && now - lastPrefetchAt < PREFETCH_MIN_GAP_MS) return
-        lastPrefetchAt = now
-        lastPrefetchKey = originKey
-        io.execute {
-            try { fetchToFile(url, htmlFile(ctx, originKey), withAuth = true) } catch (_: Throwable) { }
-        }
-    }
-
-    /** base 这台服务器有没有可用的 HTML 副本（跨服务器一律不认，见文件头第 2 条） */
-    fun hasHtml(ctx: Context, base: String): Boolean {
-        return try {
-            val key = originKeyOf(base) ?: return false
-            val f = htmlFile(ctx, key)
-            f.isFile && f.length() > 512
-        } catch (_: Throwable) {
-            false
-        }
-    }
-
-    fun readHtml(ctx: Context, base: String): String? {
-        return try {
-            val key = originKeyOf(base) ?: return null
-            val f = htmlFile(ctx, key)
-            if (f.isFile && f.length() > 512) f.readText(Charsets.UTF_8) else null
-        } catch (_: Throwable) {
-            null
-        }
-    }
-
-    /**
-     * base 这台服务器有没有一份「能真跑起来」的资源副本：至少一个 js。
-     * 只有 HTML 没有 js 时回退是白屏，还不如直接出原生错误页（更明确）。
-     */
-    fun hasAssets(ctx: Context, base: String): Boolean {
-        return try {
-            val key = originKeyOf(base) ?: return false
-            dirOf(ctx, key).listFiles()?.any { it.name.endsWith(".js") && it.length() > 0 } == true
-        } catch (_: Throwable) {
-            false
-        }
-    }
-
-    /**
-     * base 这台服务器的资源副本统计：（文件个数, 总字节）。
-     * 只数资源（js/css/woff），不含入口 HTML 副本 —— 两者在诊断页分开显示才有意义：
-     * 「HTML 有、资源 0」说明页面存下来了但 js 没存上（离线回退会故意拒绝这种状态）。
+     * base 这台服务器的资源缓存统计：（文件个数, 总字节）。
      */
     fun assetStats(ctx: Context, base: String): Pair<Int, Long> {
         return try {
             val key = originKeyOf(base) ?: return Pair(0, 0L)
-            val files = dirOf(ctx, key).listFiles()
-                ?.filter { it.isFile && it.name != "__index.html" } ?: emptyList()
+            val files = dirOf(ctx, key).listFiles()?.filter { it.isFile } ?: emptyList()
             Pair(files.size, files.sumOf { it.length() })
         } catch (_: Throwable) {
             Pair(0, 0L)
         }
     }
 
-    /** 清空所有代的缓存（设置页「清除离线缓存」用；正常路径不需要调） */
+    /** 清空所有代的缓存（设置页「清除资源缓存」用；正常路径不需要调） */
     fun clear(ctx: Context) {
         try { root(ctx).listFiles()?.forEach { it.deleteRecursively() } } catch (_: Throwable) { }
-        lastPrefetchAt = 0L
-        lastPrefetchKey = ""
         Log.i(TAG, "cache cleared")
     }
 }
