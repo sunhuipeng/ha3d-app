@@ -25,6 +25,7 @@ import android.widget.LinearLayout
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
+import android.webkit.CookieManager
 import androidx.core.content.ContextCompat
 import com.google.zxing.integration.android.IntentIntegrator
 
@@ -90,10 +91,11 @@ class SettingsActivity : Activity() {
         })
         refreshLocalSpinner()
 
-        /* 外网地址：单个，手动输入（代码里不写死） */
+        /* 外网地址：单个，手动输入（普通外网地址或飞牛 FN Connect 地址均可）；
+           是飞牛还是普通由 Shell 运行时按域名区分，飞牛的 403 会自动跳登录页 */
         etRemote = EditText(this).apply {
             setText(Prefs.remote(this@SettingsActivity))
-            hint = "外网地址（如内网穿透域名），留空则外出时仍用内网地址"
+            hint = "外网地址（普通域名或 <service>.<fnid>.fnos.net），留空仍用内网地址"
             inputType = InputType.TYPE_TEXT_VARIATION_URI
             setSingleLine(true); textSize = 14f
         }
@@ -167,7 +169,25 @@ class SettingsActivity : Activity() {
         btnClearCache.setOnClickListener {
             WebCache.clear(this)
             diag.text = "运行诊断\n${Shell.diagText()}\n${NetEnv.describe(this@SettingsActivity)}"
-            Toast.makeText(this, "已清除", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "已清除资源缓存", Toast.LENGTH_SHORT).show()
+        }
+
+        /* 清除所有 Cookie（与资源缓存完全不同）：清 WebView CookieManager 的全部 Cookie
+           + Prefs 里的飞牛 Cookie 原生副本。用于验证「从零登录」的完整流程：
+           清掉后回到页面，飞牛地址会重新 403 → 跳登录页 → 登录 → 跳回。
+           注意不动 auth_token（那是 home 的登录 token，不是 Cookie）。 */
+        val btnClearCookies = Button(this).apply {
+            text = "清除所有 Cookie（重置登录态）"; textSize = 13f
+        }
+        btnClearCookies.setOnClickListener {
+            try {
+                val cm = CookieManager.getInstance()
+                cm.removeAllCookies(null)
+                cm.flush()
+            } catch (_: Throwable) { }
+            Prefs.clearAllFnCookies(this)
+            Toast.makeText(this, "已清除所有 Cookie 和飞牛登录副本，请重启 App 后验证完整流程",
+                Toast.LENGTH_LONG).show()
         }
 
         /* 扫码授权：App 已登录 = 授权方，扫另一台设备登录页展示的一次性二维码，
@@ -194,7 +214,7 @@ class SettingsActivity : Activity() {
             addView(etLocal)
             addView(label("使用地址（连家里 WiFi 时用哪个）"))
             addView(spLocal)
-            addView(label("外网地址（单个，手动输入）"))
+            addView(label("外网地址（普通域名或飞牛 fnos.net，飞牛 403 会自动跳登录）"))
             addView(etRemote)
             addView(label("家里 WiFi 名称（用于自动判断在家/外出）"))
             addView(etHomeSsid)
@@ -211,6 +231,7 @@ class SettingsActivity : Activity() {
             addView(swKeep)
             addView(diag)
             addView(btnClearCache)
+            addView(btnClearCookies)
         }
         setContentView(android.widget.ScrollView(this).apply {
             setBackgroundColor(Color.rgb(255, 255, 255))

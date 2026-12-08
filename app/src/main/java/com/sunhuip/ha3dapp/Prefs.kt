@@ -14,12 +14,12 @@ object Prefs {
     private const val NAME = "shell"
     private const val K_LOCAL = "local_url"
     private const val K_LOCAL_SELECTED = "local_selected"
-    private const val K_APP_VER = "app_version"
     private const val K_KEEP_AWAKE = "keep_awake"
     private const val K_AUTH_TOKEN = "auth_token"
     private const val K_REMOTE_URL = "remote_url"
     private const val K_HOME_SSIDS = "home_ssids"
     private const val K_NETWORK_MODE = "network_mode"
+    private const val K_FN_COOKIES = "fn_cookies"
 
     /**
      * 登录 token（服务端 session id）。存在原生层、不依赖 WebView cookie，
@@ -38,6 +38,58 @@ object Prefs {
     fun clearAuthToken(ctx: Context) {
         ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit()
             .remove(K_AUTH_TOKEN).apply()
+    }
+
+    /**
+     * 飞牛门户（<fnid>.fnos.net）登录会话 cookie 的原生副本，按 host 存整串。
+     *
+     * 为什么要自己抄一份：飞牛门户写 fnos-token 用的是 `expires: void 0`——**会话 cookie**，
+     * 没有 Max-Age/Expires，WebView 进程一退就丢（2026-12-08 用网关沙盒复现：会话 cookie
+     * 重开必 403、同场景换成带 Max-Age 的持久 cookie 则正常）。这就是「每次退出 App 都要
+     * 重登飞牛」的根因。登录成功后抄一份到这里，下次导航前由 Shell.seedFnCookies 重种。
+     *
+     * 只落应用私有目录：等同于登录凭据，不能外泄。
+     */
+    fun fnCookie(ctx: Context, host: String): String? {
+        val raw = ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+            .getString(K_FN_COOKIES, null) ?: return null
+        return try {
+            org.json.JSONObject(raw).optString(host).takeIf { it.isNotBlank() }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun setFnCookie(ctx: Context, host: String, cookie: String) {
+        val sp = ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+        val obj = try {
+            org.json.JSONObject(sp.getString(K_FN_COOKIES, "{}") ?: "{}")
+        } catch (_: Throwable) {
+            org.json.JSONObject()
+        }
+        try {
+            obj.put(host, cookie)
+        } catch (_: Throwable) {
+            return
+        }
+        sp.edit().putString(K_FN_COOKIES, obj.toString()).apply()
+    }
+
+    fun clearFnCookie(ctx: Context, host: String) {
+        val sp = ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+        val obj = try {
+            org.json.JSONObject(sp.getString(K_FN_COOKIES, "{}") ?: "{}")
+        } catch (_: Throwable) {
+            return
+        }
+        obj.remove(host)
+        sp.edit().putString(K_FN_COOKIES, obj.toString()).apply()
+    }
+
+    /** 清空全部飞牛 Cookie 原生副本（设置页「清除所有 Cookie」用：验证从零登录流程） */
+    fun clearAllFnCookies(ctx: Context) {
+        ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit()
+            .remove(K_FN_COOKIES).apply()
     }
 
     /**
@@ -84,8 +136,9 @@ object Prefs {
     /* ---------------- 网络环境判定（见 NetEnv.kt / 2026-11-19 混合策略） ---------------- */
 
     /**
-     * 外网入口（JMGLink 等）。**只由用户在设置页填写，代码里不写死任何真实地址**。
+     * 外网入口（普通外网地址或飞牛 FN Connect 地址，单个）。只由用户在设置页填写，代码不写死。
      * 复用老版本的 remote_url 键，老用户升级后无需重填。未设置 = 空串。
+     * 是普通还是飞牛由 Shell 在运行时按域名（含 fnos.net）区分：飞牛的 403 走登录跳转，普通地址按原样加载。
      */
     fun remote(ctx: Context): String =
         ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).getString(K_REMOTE_URL, "") ?: ""
@@ -128,20 +181,6 @@ object Prefs {
         }
         ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit()
             .putString(K_NETWORK_MODE, v)
-            .apply()
-    }
-
-    /**
-     * 上次连到的服务端版本号（根 package.json 的 version）。
-     * 用作离线缓存的「代」：发版就换目录，旧缓存整体作废。
-     * 同步可读，不需要等网络，冷启动时命中判断不会因为取版本而卡住。
-     */
-    fun appVersion(ctx: Context): String? =
-        ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).getString(K_APP_VER, null)
-
-    fun setAppVersion(ctx: Context, ver: String) {
-        ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit()
-            .putString(K_APP_VER, ver.trim())
             .apply()
     }
 
