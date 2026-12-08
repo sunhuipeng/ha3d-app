@@ -1,5 +1,6 @@
 /*
- * Shell.kt — WebView 单例容器（进程内唯一实例，Activity 只做 attach/detach）。
+ * Shell.kt — WebView 容器：进程内只有一个 WebView 实例（单例）
+ * （挂在 FrameLayout 里，Activity 只做 attach/detach）。
  *
  * 为什么不再由 MainActivity 持有：Activity 一销毁就 destroy() 会把 three.js 场景、
  * 已建立的 HA WebSocket、楼层缓存全部作废——按返回退出再进、系统低内存回收 Activity，
@@ -24,7 +25,11 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.ViewGroup
+import android.widget.FrameLayout
+import android.widget.TextView
 import android.widget.Toast
+import android.view.Gravity
+import android.view.View
 import android.webkit.JavascriptInterface
 import com.google.zxing.integration.android.IntentIntegrator
 import android.webkit.SslErrorHandler
@@ -44,7 +49,7 @@ object Shell {
     lateinit var app: Context
         private set
 
-    /** 进程内唯一 WebView（null = 还没创建 / 已被 release） */
+    /** 显示层 WebView（进程内单例；null = 还没创建 / 已被 release） */
     var web: WebView? = null
         private set
 
@@ -71,56 +76,40 @@ object Shell {
      * 飞牛给第三方/Docker 服务分配的三级域名（<service>.<fnid>.fnos.net）自带网关鉴权：
      * 未登录时网关返回 403「FN Connect 暂无权限访问该服务」静态页，且不会自动跳登录页。
      * 因此这里在检测到服务地址主框架 403 时，自动打开管理页 <fnid>.fnos.net 让用户登录
-     * （账号/密码/令牌都在同一个 WebView 内完成），登录种下 fnos-token cookie 后自动跳回服务地址。
+     * （账号/密码/令牌都在同一个 WebView 内完成），登录成功后自动跳回服务地址。
      *
-     * ⚠ 2026-12-08 更正：飞牛这枚 fnos-token 是**会话 cookie**（门户前端 `expires: void 0`，
-     * 网关沙盒实测重开进程必 403），CookieManager.flush 救不了它。所以登录态由我们自己
-     * 抄进 Prefs 再补种，见下方 persistFnCookies / seedFnCookies。 */
-    /** 非 null = 正在等待飞牛管理页登录；值是登录成功后要跳回的服务地址 */
-    private var fnLoginFor: String? = null
-    /** 上次从登录页跳回服务地址的时间戳（防 403 抖动导致反复跳转） */
+     * ⚠ 2026-12-08 真机抓包更正：网关票据实际叫 entry-token（门户主域与外网服务页同值），
+     * 另有 osrt/osst 只在门户主域。早期代码臆想的 fnos-token/fnos-long-token 根本不存在，
+     * 相关判断已全部改读 entry-token。App 侧只抄不写（persistFnCookies 备查），
+     * 票据由门户独家维护 —— 理由见「为什么 App 不再自己写飞牛票据」。 */
+    /** 上一次真正加载服务页的时刻：刚落地的 2.5s 内遇到 403 先补一次重载，而不是立刻判失效 */
     private var fnReturnAt = 0L
-    /** 本次进程内自动跳登录的次数（防 token 失效时死循环，上限 2 次） */
-    private var fnAutoTries = 0
-    /** 等待登录期间轮询 fnos-token 的 Handler / 状态 */
-    private val fnPoll = Handler(Looper.getMainLooper())
-    private var fnPolling = false
-    private var fnPollRuns = 0
-    /** 进入登录页时的 fnos-token 基线：只有出现「新的」token 才算登录成功（避免旧 cookie 误判） */
-    private var fnTokenBefore = ""
-    /** 本次登录对应的飞牛主域（<fnid>.fnos.net），读 cookie 用 */
-    private var fnPortalHost: String? = null
-    /** 是否已真正加载过 /login 页：403 错误页的 onPageFinished 不能算，避免竞态误判 */
-    private var fnLoginSeen = false
 
-    /* 403（onReceivedHttpError）回调里直接 loadUrl 会被当前 403 文档的加载流程覆盖——
-     * 表现正是「Toast 出来了但页面纹丝不动」。统一改成：先停掉当前加载，延后一小段
-     * 再导航，并对多次 403 回调做防抖（清 Cookie 不会重置这些进程内状态，故每次都走这里）。 */
-    private var fnRedirectPending = false
-    private val fnRedirectTask = object : Runnable {
-        var url: String = ""
-        override fun run() {
-            fnRedirectPending = false
-            if (url.isEmpty()) return
-            Log.i(TAG, "fnRedirect -> $url")
-            web?.loadUrl(url)
-        }
-    }
+    /* 飞牛 FN Connect 网关鉴权（2026-12-08 用无头 Chrome 实测确认，别再凭猜）
+     * ------------------------------------------------------------------
+     * · 票据是 entry-token，门户前端用 js-cookie 写入，**domain=.<fnid>.fnos.net**。
+     *   也就是说它本来就是 Domain cookie，门户主域与服务子域（home.<fnid>.fnos.net）
+     *   天然共享同一份 —— 任何「把票抄到服务子域」的动作都是多余，抄了反而产生同名两份
+     *   （host-only + Domain），网关取到旧的那份就 403 —— 所以 App 一行都不写。
+     * · 未登录时服务子域返回 403 静态页（不会自动跳登录页），只有门户主域才落到 /login。
+     * · 所以策略只有一条线：先过门户 → 停在桌面就等 800ms 进服务页；
+     *   门户自己落登录页 → 交给门户，程序不干预，用户登录完门户自己跳回桌面再接上。
+     *   实现见 startPortalThenEnter / onPortalLanded。
+     */
 
-    private fun fnRedirect(url: String, delayMs: Long = 250L) {
-        /* 只防「同一目标」的重复跳；补种重载 base 与跳 /login 是不同 URL，
-           不能互相吞掉，否则 403 快速回来时真正的登录跳转会被挡没。 */
-        if (fnRedirectPending && fnRedirectTask.url == url) return
-        fnRedirectPending = true
-        try { web?.stopLoading() } catch (_: Throwable) { }
-        fnRedirectTask.url = url
-        main.removeCallbacks(fnRedirectTask)
-        main.postDelayed(fnRedirectTask, delayMs)
-    }
+    /* ---------------- 进外网：先过一遍飞牛桌面，再跳项目页（单 WebView） ----------------
+     * 2026-12-08 用户 PC 实测确认：长时间不访问门户后，直接访问服务子域会 403；
+     * 先访问门户主域 <fnid>.fnos.net，entry-token 会更新，随后服务子域恢复可用。
+     *
+     * 不再用「底层隐藏 WebView」换票：两个实例虽共享 CookieManager，但门户会话与服务子域的
+     * entry-token 是两套东西，中间再叠一层时序，出问题看不出卡在哪。现在就在显示层自己走
+     * 一遍 PC 的路径，逻辑只有一条线（实现见 startPortalThenEnter / onPortalLanded）。 */
+
+    /** 承载显示层 WebView 的根容器（遮罩要叠在它上面） */
+    private var rootContainer: FrameLayout? = null
 
     private var hostRef: WeakReference<Activity>? = null
     private var recheckPending = false
-    private var warmup: WebView? = null
     private var policyApplied = false
     private val main = Handler(Looper.getMainLooper())
 
@@ -135,14 +124,13 @@ object Shell {
         try {
             CookieManager.getInstance().setAcceptCookie(true)
         } catch (_: Throwable) { }
-        warmUp()
         registerNetworkCallback()
     }
 
-    /** 把内存中的 cookie 落盘：进后台 / 登出后调用，保证重启 App 仍保持登录 */
+    /** 把内存中的 cookie 落盘（进后台时调用），保证重启 App 仍保持登录 */
     fun flushCookies() {
         try { CookieManager.getInstance().flush() } catch (_: Throwable) { }
-        /* 顺手把飞牛登录态抄一份：它的 fnos-token 是会话 cookie，不抄就随进程一起没了 */
+        /* 顺手把飞牛登录态整串抄一份到 Prefs，仅供设置页诊断查看（不回种、不参与登录流程） */
         try { currentBase?.let { persistFnCookies(it) } } catch (_: Throwable) { }
     }
 
@@ -187,7 +175,7 @@ object Shell {
 
     /**
      * 退出 home 登录：只清原生 token 与 ha3d_session —— **不能 removeAllCookies**。
-     * WebView 的 CookieManager 里还存着飞牛登录会话 fnos-token（外网 FN Connect 网关鉴权用），
+     * WebView 的 CookieManager 里还存着飞牛网关票据 entry-token（外网 FN Connect 鉴权用），
      * 一并清掉会导致下次外网访问又被 403 打回登录页。改成只把已知 origin 的 ha3d_session 置过期。
      */
     fun clearAuth() {
@@ -236,48 +224,72 @@ object Shell {
         } catch (_: Throwable) { false }
     }
 
-    /** 读飞牛登录会话 cookie（fnos-token），未登录返回空串 */
+    /**
+     * URL 是否落在飞牛登录页。只查 path + hash，**不查 query**：
+     * 门户桌面常带 ?redirect=%2Flogin 这类参数，整串 contains 会把桌面误判成登录页，
+     * 于是「桌面 → 立刻跳登录页 → 又判成桌面」来回打转。hash 路由 /#/login 靠 fragment 命中。
+     */
+    private fun isFnLoginUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        return try {
+            val u = java.net.URI(url)
+            val probe = u.path.orEmpty() + "#" + u.fragment.orEmpty()
+            probe.contains("login", ignoreCase = true)
+        } catch (_: Throwable) {
+            url.contains("/login", ignoreCase = true)
+        }
+    }
+
+    /**
+     * 读飞牛网关鉴权票据 entry-token，未登录返回空串。
+     * 2026-12-08 更正：早期臆想的 fnos-token / fnos-long-token 实际不存在。
+     * 真机抓包证实——门户主域 <fnid>.fnos.net 与外网服务页 home.<fnid>.fnos.net
+     * 都只有 entry-token（同值），osrt/osst 只在门户主域。网关鉴权用的是 entry-token。
+     * 保留 readFnToken 函数名避免动所有调用点，读的实际是 entry-token。
+     */
     private fun readFnToken(portal: String): String {
         val raw = try { CookieManager.getInstance().getCookie("https://$portal") } catch (_: Throwable) { null }
             ?: return ""
         return raw.split(";").map { it.trim() }
-            .firstOrNull { it.startsWith("fnos-token=") }
-            ?.substringAfter("fnos-token=") ?: ""
+            .firstOrNull { it.startsWith("entry-token=") }
+            ?.substringAfter("entry-token=") ?: ""
     }
 
-    /* ---------------- 飞牛登录态自持久化（会话 cookie 补种） ----------------
-     * 2026-12-08 实测结论（网关沙盒 + 门户前端代码双向验证）：
-     *   · 飞牛门户写 fnos-token 用 `expires: void 0` → 会话 cookie，进程一退就没；
-     *   · 对照组：同一网关换成带 Max-Age 的持久 cookie，重开进程仍 200。
-     * 所以「每次退出 App 都要重登飞牛」不是没 flush，而是这枚 cookie 天生不落盘。
-     * 对策：登录成功/页面落地时把该 host 的整串 cookie 抄进 Prefs，导航前按 30 天重种。
+    /* ---------------- 飞牛登录态快照（只抄不写） ----------------
+     * 2026-12-08 二修定稿：这里的 Prefs 副本**只用于设置页诊断与排障**，不再参与登录流程。
+     * 早期版本导航前会拿它「重种」回 cookie（30 天 Max-Age + Domain），实测这条路是害人的：
+     * 门户正要下发新票时，App 抢先种一份旧的同名同域 cookie，后面的写入顺序只要有一点偏差，
+     * 留在浏览器里的就是旧值 —— 表现就是「刚登录完、进 home 又被弹回登录页」。
+     * 登录态的唯一真相是 WebView 自己的 cookie store（onPause 已 flush 落盘）。
      */
 
-    /** 本次冷启动是否已用本地副本静默重试过（避免 403 死循环） */
-    private var fnSeedRetried = false
-    /** 本轮登录页是否已注入「保持登录」 */
-    private var fnKeepLoginInjected = false
 
     /**
      * 把一段 cookie 字符串存进 Prefs 作为冷启动重种副本。
-     * 只要含 fnos-token / fnos-long-token 任一即存（长令牌也是有效的登录态，且自带 30 天）。
+     * 2026-12-08 更正：不再只认臆想的 fnos-token/fnos-long-token（真机抓包证实不存在）。
+     * 真实登录态以 entry-token 为准——只要整串里含 entry-token 就整串存下
+     * （entry-token/osrt/osst/语言项一起收），供诊断面板显示长度与一致性。
+     * 用 entry-token 作为「确实是登录态」的判据，避免把只有 language 的无关串存进去。
      */
     private fun persistFnCookieString(raw: String?, portal: String) {
         if (raw.isNullOrBlank()) return
-        if (!raw.contains("fnos-token=") && !raw.contains("fnos-long-token=")) return
+        if (!raw.contains("entry-token=")) return
         Prefs.setFnCookie(app, portal, raw)
     }
 
     /**
      * 合并「门户主域」与「服务地址」两处 cookie 后存进 Prefs。
      *
-     * 关键：网关在访问服务地址 <service>.<fnid>.fnos.net 时会 Set-Cookie 一枚 domain=服务子域的
-     * 新 fnos-token，门户主域那枚可能是旧的甚至没有。旧版只读门户主域，导致存进 Prefs 的是
-     * 旧 token —— 冷启动只能靠这份旧副本，于是又被 403；而热切换靠 WebView 内存里的新 token
-     * 能过，表现就是「切内网再切外网免登、直接冷启动却要重登」。
-     * 服务地址优先（它才是网关实际鉴权用的那一份），门户主域兜底，按 name 去重。
+     * 关键：服务地址 <service>.<fnid>.fnos.net 与门户主域的 cookie 集合并不相同
+     * （真机抓包：服务页只有 entry-token，门户主域另有 osrt/osst/语言项）。
+     * 两处都读、合并去重，才能把完整登录态存下来。服务地址优先（它才是网关实际鉴权的那一份），
+     * 门户主域兜底（补 osrt/osst 等门户侧 cookie），按 name 去重。
      */
-    private fun persistFnCookiesForPortal(portal: String, serviceUrl: String? = null) {
+    private fun persistFnCookiesForPortal(
+        portal: String,
+        serviceUrl: String? = null,
+        portalFirst: Boolean = false,
+    ) {
         val cm = CookieManager.getInstance()
         val merged = LinkedHashMap<String, String>()
         fun absorb(url: String) {
@@ -289,8 +301,13 @@ object Shell {
                 if (name.isNotEmpty() && !merged.containsKey(name)) merged[name] = pair
             }
         }
-        serviceUrl?.let { absorb(it) }               // 服务子域优先
-        absorb("https://$portal")                    // 门户主域兜底
+        if (portalFirst) {
+            absorb("https://$portal")                // 门户刚刷新出的 entry-token 优先
+            serviceUrl?.let { absorb(it) }
+        } else {
+            serviceUrl?.let { absorb(it) }           // 服务子域优先
+            absorb("https://$portal")                // 门户主域兜底
+        }
         persistFnCookieString(merged.values.joinToString("; "), portal)
     }
 
@@ -304,300 +321,401 @@ object Shell {
         persistFnCookies(url)
     }
 
-    /**
-     * 把 Prefs 里的飞牛登录 cookie 种回目标 origin。
-     * Domain 必须挂父域（.&lt;fnid&gt;.fnos.net）：网关鉴权发生在服务子域
-     * （home.&lt;fnid&gt;.fnos.net），host-only cookie 送不到那里。
-     * 用 30 天 Max-Age 覆盖原会话语义 —— 这正是「重开也还在」的关键。
-     * @return 是否真的种下了（没有副本 / 种失败返回 false）
-     */
-    private fun seedFnCookies(url: String): Boolean {
-        val portal = fnPortalHostOf(url) ?: return false
-        val saved = Prefs.fnCookie(app, portal) ?: return false
-        val secure = if (url.startsWith("https://", true)) "; Secure" else ""
-        val cm = CookieManager.getInstance()
-        var planted = false
-        saved.split(";").map { it.trim() }.forEach { pair ->
-            val i = pair.indexOf('=')
-            if (i <= 0) return@forEach
-            val name = pair.substring(0, i).trim()
-            val value = pair.substring(i + 1).trim()
-            /* 门户自己的守卫会把空值/字符串 "undefined" 当未登录，别把脏值种回去 */
-            if (name.isEmpty() || value.isEmpty() || value == "undefined") return@forEach
-            try {
-                cm.setCookie(
-                    "https://$portal",
-                    "$name=$value; Domain=.$portal; Path=/; Max-Age=2592000$secure",
-                )
-                planted = true
-            } catch (_: Throwable) { }
-        }
-        if (planted) try { cm.flush() } catch (_: Throwable) { }
-        return planted
-    }
+    /* seedFnCookies / hasLiveFnToken 已删除（2026-12-08 二修）。
+       理由见下方「为什么 App 不再自己写飞牛票据」——用 Prefs 快照补种，只会在门户正要下发
+       新票时把同名 cookie 顶成旧值，属于净损失。冷启动靠 CookieManager 自己的磁盘持久化
+       （onPause 已 flush），真丢了就回门户登录，这才是唯一真相。 */
 
-    /**
-     * 飞牛登录页就绪：先把「保持登录」勾上（门户用 localStorage 的 os-keep-login 记这个开关），
-     * 这样登录后服务端会额外下发 30 天有效的 fnos-long-token，冷启动能自己续期——
-     * 双保险，即便哪天我们的 cookie 副本丢了也能自愈。只注入一次。
+    /* ---------------- 流程日志：写文件，无 adb 也能排障 ----------------
+     * 飞牛这几步（过门户 / 落登录页 / 进服务页 / 403 回门户）只在真机上才复现，
+     * 而这类定制壳经常连不上 adb。把关键决策同时写进 App 私有目录 fnlog.txt
+     * （保留最近 300 行，每次整文件重写，几十 KB 以内，开销可忽略）。
+     * 复现一次后把这个文件发出来，就能看清到底卡在哪一步、票是空的还是被顶掉的。
+     * 位置：Android/data/com.sunhuip.ha3dapp/files/fnlog.txt
      */
-    fun onFnLoginPageReady(url: String?) {
-        if (fnLoginFor == null || url.isNullOrBlank()) return
-        val portal = fnPortalHost ?: return
-        val host = try { java.net.URI(url).host } catch (_: Throwable) { null } ?: return
-        if (!host.equals(portal, ignoreCase = true)) return
-        val onLoginPage = url.contains("login", ignoreCase = true)
+    private val fnLogLines = java.util.ArrayDeque<String>()
+    private fun fnLog(msg: String) {
+        Log.i(TAG, msg)
         try {
-            /* ① 保持登录：门户用 localStorage 的 os-keep-login 记这个开关，
-                  勾上后服务端会额外下发 30 天有效的 fnos-long-token */
-            web?.evaluateJavascript(
-                "(function(){try{localStorage.setItem('os-keep-login','1');return '1'}catch(e){return '0'}})()",
-            ) { r ->
-                if (r != null && r.contains("1")) fnKeepLoginInjected = true
-            }
-            /* ② 登录成功守望：飞牛把新 token 写进 cookie 时立刻通知原生回跳，
-                  不依赖 URL 变化（SPA 登录成功后往往只改前端状态） */
-            if (onLoginPage) {
-                web?.evaluateJavascript(FN_LOGIN_WATCH_JS, null)
-            }
+            val ts = java.text.SimpleDateFormat("MM-dd HH:mm:ss.SSS", java.util.Locale.US)
+                .format(java.util.Date())
+            if (fnLogLines.size >= 300) fnLogLines.pollFirst()
+            fnLogLines.addLast("$ts  $msg")
+            val dir = app.getExternalFilesDir(null) ?: java.io.File(app.filesDir, "ext")
+            dir.mkdirs()
+            java.io.File(dir, "fnlog.txt").writeText(fnLogLines.joinToString("\n"))
         } catch (_: Throwable) { }
     }
 
-    /** 登录页守望脚本：只管「fnos-token 出现新值」，不管 URL —— 避免用户按返回时误判 */
-    private val FN_LOGIN_WATCH_JS = """
-        (function(){
-          if (window.__ha3dFnWatch) return;
-          window.__ha3dFnWatch = 1;
-          function tok(){
-            var m = document.cookie.match(/(?:^|;\s*)fnos-token=([^;]*)/);
-            return m ? m[1] : '';
-          }
-          var base = tok(), n = 0;
-          var iv = setInterval(function(){
-            var t = tok();
-            if (t && t !== 'undefined' && t !== base) {
-              clearInterval(iv);
-              try { AppShell.fnLoggedIn(); } catch(e) {}
-              return;
-            }
-            if (++n > 900) clearInterval(iv);
-          }, 400);
-        })()
-    """.trimIndent()
+    /**
+     * cookie 摘要（只写 cookie 名 + 值长度 + 同名条数，不写值本体）。
+     * 排查「票到底是空的、还是同名两条互相打架」唯一可靠的手段：
+     *   entry-token(128)        = 只有一条，正常
+     *   entry-token×2(128/96)   = 同名两条，网关取哪条都可能 → 就是 403 的根源
+     *   <无 cookie>             = 这条链路上压根没票
+     */
+    /** 值的短指纹（同长度不同值时能一眼看出不是同一张票；不泄露值本体） */
+    private fun fnValueTag(v: String): String =
+        java.lang.Integer.toHexString(v.hashCode()).padStart(8, '0').take(6)
 
-    /** 登录页守望脚本命中：马上抄 cookie 并回跳（延 300ms 等 CookieManager 同步 document.cookie） */
-    fun onFnLoggedInFromJs() {
-        main.postDelayed({
-            val target = fnLoginFor ?: return@postDelayed
-            fnLoginFor = null
-            fnPolling = false
-            fnReturnAt = System.currentTimeMillis()
-            fnPortalHost?.let { persistFnCookiesForPortal(it, target) }
-            fnToast("飞牛登录成功，正在返回…")
-            navigateTo(target, reseedFn = false)
-        }, 300)
+    private fun fnCookieDigest(url: String): String {
+        val host = try { java.net.URI(url).host ?: url } catch (_: Throwable) { url }
+        val raw = try { CookieManager.getInstance().getCookie(url) } catch (_: Throwable) { null }
+        if (raw.isNullOrBlank()) return "$host: <无 cookie>"
+        val groups = LinkedHashMap<String, MutableList<String>>()
+        raw.split(";").map { it.trim() }.forEach { pair ->
+            val i = pair.indexOf('=')
+            if (i <= 0) return@forEach
+            val n = pair.substring(0, i).trim()
+            val v = pair.substring(i + 1).trim()
+            if (n.isEmpty()) return@forEach
+            groups.getOrPut(n) { mutableListOf() }.add("${v.length}#${fnValueTag(v)}")
+        }
+        val brief = groups.entries.joinToString(", ") { (n, lens) ->
+            if (lens.size == 1) "$n(${lens[0]})" else "$n×${lens.size}(${lens.joinToString("/")})"
+        }
+        return "$host: $brief"
+    }
+
+    /**
+     * 一次性清理老版本留下的重复 cookie（2026-12-08 四修）。
+     *
+     * 老版本 seedFnCookies 会把 Prefs 里整串登录态（language / ha3d_session / ost / osrt /
+     * entry-token）以 `Domain=.<fnid>.fnos.net` + 30 天 Max-Age 种回门户域。门户/服务端自己
+     * 写的是 host-only 版，于是每个名字都有两份，而且我们那份是旧值、还永不过期：
+     *      Cookie: ost=<新>; ost=<旧>
+     * 服务端取到旧的那条 → 判定未登录 → 登录完再进门户还让你登录。
+     * 日志实证：language×2 / ha3d_session×2 / ost×2 / osrt×2。
+     *
+     * 只删「存在两份」的名字里的 Domain 那份（保留服务端 host-only 那份）；
+     * 万一某个名字删完就没了（说明只有 Domain 一份），立刻用原值原样写回，净效果为零。
+     * 只跑一次（Prefs 标记），之后 App 不再写票，不会再产生。
+     */
+    private val FN_DUP_NAMES = listOf("ost", "osrt", "language", "ha3d_session")
+
+    private fun cleanResidueFnCookies(portal: String) {
+        if (Prefs.fnResidueCleaned(app)) return
+        val url = "https://$portal"
+        val cm = CookieManager.getInstance()
+        fun valuesOf(name: String, raw: String?): List<String> =
+            (raw ?: "").split(";").map { it.trim() }.mapNotNull { pair ->
+                val i = pair.indexOf('=')
+                if (i <= 0) null
+                else if (pair.substring(0, i).trim() == name) pair.substring(i + 1).trim() else null
+            }
+        fun snapshot(): String? = try { cm.getCookie(url) } catch (_: Throwable) { null }
+
+        val before = snapshot()
+        if (before.isNullOrBlank()) {
+            Prefs.setFnResidueCleaned(app)
+            return
+        }
+        val acted = ArrayList<String>()
+        FN_DUP_NAMES.forEach { name ->
+            val vals = valuesOf(name, before)
+            if (vals.size < 2) return@forEach
+            val keep = vals.first()
+            try {
+                /* 只命中 Domain 版；host-only 版不受影响 */
+                cm.setCookie(url, "$name=; Domain=.$portal; Path=/; Max-Age=0; Secure")
+            } catch (_: Throwable) { return@forEach }
+            val left = valuesOf(name, snapshot())      // 删完必须重读，before 是快照不会变
+            when {
+                left.isEmpty() -> {
+                    /* 原来只有 Domain 一份（判定为两份是误读）：原样写回，净效果为零 */
+                    try {
+                        cm.setCookie(url, "$name=$keep; Domain=.$portal; Path=/; Max-Age=2592000; Secure")
+                    } catch (_: Throwable) { }
+                    acted.add("$name 已还原")
+                }
+                left.size < vals.size -> acted.add("$name×${vals.size}→${left.size}")
+                else -> acted.add("$name 未变")
+            }
+        }
+        try { cm.flush() } catch (_: Throwable) { }
+        Prefs.setFnResidueCleaned(app)
+        fnLog("修复: 清理老版本重复 cookie [${acted.joinToString(", ")}]")
+        fnLog("  cookie 现状 → 门户 ${fnCookieDigest(url)}")
     }
 
     private fun fnToast(msg: String) {
         main.post { try { Toast.makeText(app, msg, Toast.LENGTH_SHORT).show() } catch (_: Throwable) { } }
     }
 
+    /* ---------------- 进外网：先过一遍飞牛桌面，再跳项目页（单 WebView） ----------------
+     *
+     * 为什么不用双 WebView：两个实例虽然共享 CookieManager，但门户那份会话（osrt/osst）与服务
+     * 子域的 entry-token 是两套东西，中间再叠一层「谁先谁后、谁抄谁」的时序，出问题根本看不出
+     * 卡在哪。现在就在显示层本身走一遍 PC 的路径，只有一条线：
+     *   访问 <fnid>.fnos.net → 桌面起来了（没被踢去登录页）＝票据有效 → 立刻跳服务地址。
+     * 期间用一层遮罩盖住桌面，用户只看到「正在连接飞牛…」，也顺带能看出卡在哪一步。
+     */
+
+    /** 待进入的服务地址；非空 = 正在「先桌面后项目页」流程里 */
+    private var fnEnterTarget: String? = null
+    /** 桌面已落地、已排过跳转（防 onPageFinished 多次触发重复跳） */
+    private var fnEnterJumped = false
+    /** 门户自己落到了登录页：此刻起完全交给门户，程序不干预；回到桌面即视为登录完成 */
+    private var fnLoginPageHold = false
+    /** 本次环境重配里「借桌面换票」试过几次（防 进→403→进 打转） */
+    private var fnEnterTried = 0
+    private val fnEnterTimer = Handler(Looper.getMainLooper())
+
     /**
-     * 服务地址被 FN Connect 网关 403 拒绝（无 fnos-token / 会话失效）：
-     * 打开飞牛登录页 <fnid>.fnos.net/login，账号/密码/令牌都在同一 WebView 内完成。
-     * 不改 currentBase —— 它是「该回哪个地址」的真相，登录只是临时借道。
+     * 门户桌面落地后等多久再跳服务页（用户 2026-12-08 定稿：不比对新旧票，固定 800ms）。
+     * 门户前端要靠自己的 JS 把 entry-token 落进 cookie，落地那一刻可能还没写完。
+     */
+    private val PORTAL_SETTLE_MS = 800L
+
+    /**
+     * 一轮环境里最多自动「回门户」几次。
+     * 正常情况第一次就能换到票；连续两次都换不回来，说明不是票的问题（服务端拒绝），
+     * 再绕只会让用户看着页面来回跳，所以停在门户交给人。
+     */
+    private val MAX_PORTAL_ROUNDS = 2
+
+    /** 距离上一次真正进入服务页多长时间内，回前台不重复走门户（避免切出去几秒回来就重载） */
+    private val RESUME_REENTER_COOLDOWN_MS = 60_000L
+
+    /** 上一次成功进入服务页的时刻（配合 RESUME_REENTER_COOLDOWN_MS） */
+    private var fnEnteredAt = 0L
+
+    /**
+     * 进入外网服务页：先在**显示层**访问门户桌面，桌面起来了再跳服务地址。
+     * @param target 最终要进的服务地址（外网 fnos 子域）
+     */
+    private fun startPortalThenEnter(target: String, portal: String) {
+        fnEnterTarget = target
+        fnEnterJumped = false
+        showMask("正在连接飞牛…")
+        /* ⚠ currentBase 始终指向「该进的服务地址」，门户只是借道，绝不能用 navigateTo(portal)：
+           那样 currentBase 会变成门户主域，后果是 ——
+             ① 登录完回跳时把用户送到门户桌面而不是项目页；
+             ② 服务页 403 时 sameHost(failingUrl, base) 不匹配，自动救场被忽略。
+           两条叠起来就是「登录完回桌面、然后又让我登录」。 */
+        currentBase = target
+        /* 不预置任何飞牛票据（2026-12-08 二修）：门户页自己会读自己那份 Domain 票，
+           票有效就直接进桌面。App 拿 Prefs 里的旧快照去"补"一遍，只会在门户正要下发
+           新票时把同名 cookie 顶成旧值 —— 表现就是「登录完进桌面、门户又说没登录」。 */
+        fnLog("enter: 过门户 https://$portal（目标 $target）")
+        fnLog("  cookie 现状 → 门户 ${fnCookieDigest("https://$portal")}")
+        cleanResidueFnCookies(portal)   // 一次性：清掉老版本种下的同名重复票
+        web?.loadUrl("https://$portal")
+        fnEnterTimer.removeCallbacksAndMessages(null)
+        fnEnterTimer.postDelayed({
+            if (fnEnterTarget == target) {
+                fnLog("enter: 门户 12s 没加载完（超时），先直连服务页试一次")
+                enterService(target, "门户超时")
+            }
+        }, 12_000)
+    }
+
+    /** 结束「先桌面后项目页」，真正加载服务页 */
+    private fun enterService(target: String, why: String) {
+        if (fnEnterTarget == null) return
+        fnEnterTarget = null
+        fnEnterJumped = true
+        fnEnterTimer.removeCallbacksAndMessages(null)
+        /* ⚠ 这里**只读不写** cookie（2026-12-08 二修，务必别再"帮忙"写票）。
+           门户前端才是 entry-token 的唯一作者：它写 Domain=.<fnid>.fnos.net，服务子域天然共享。
+           App 侧任何回写都只有两种结局：
+             ① 与门户刚下发的那条同名同域 → 覆盖成旧值，门户自己先判失效，回头弹登录页；
+             ② Domain/Path 对不上 → 落成第二条同名 cookie，两条一起发出去，网关取到旧的 → 403。
+           「登录完跳 home 又跳登录页」就是 ①。
+           所以只把内存里现成的活 cookie 抄进 Prefs 备查，绝不回写、绝不删除。 */
+        val portal = fnPortalHostOf(target)
+        if (portal != null) persistFnCookiesForPortal(portal, target, portalFirst = true)
+        fnLog("enter: 门户 OK（$why）-> 服务页 $target")
+        if (portal != null) fnLog("  cookie 现状 → 门户 ${fnCookieDigest("https://$portal")}｜服务 ${fnCookieDigest(target)}")
+        /* 记「刚回到服务页」：万一这一下 403（票还没在网络栈生效），
+           onFnNoPermission 会先等窗口结束补一次重载，而不是直接判「要登录」。 */
+        fnReturnAt = System.currentTimeMillis()
+        fnEnteredAt = fnReturnAt
+        updateMask("正在进入项目页…")
+        navigateTo(target)
+    }
+
+    /**
+     * 门户页落地时推进流程（Client.onPageFinished 里调）。整条路只有两个分支：
+     *
+     *   ① 还在登录页 → **什么都不做**，把控制权交给门户自己。
+     *      用户口径（流程图）：登录失效时门户会自己跳登录页，程序不要干扰；
+     *      登录完成后门户也会自己跳回桌面，我们等那一刻就行。
+     *      这里只撤掉遮罩（让用户看得见、点得到）和 12s 超时（用户可能要输密码/验证码，
+     *      不能被程序半路踢到服务页）。
+     *      ⚠ fnEnterTarget 必须保留 —— 用户登录完回到桌面时本函数会再次进来，
+     *        走下面的分支接上，否则「登录完成后自动进 home」就断了。
+     *
+     *   ② 停在桌面 → 等 PORTAL_SETTLE_MS 让门户前端把 entry-token 写进 cookie，再跳 home。
+     *      这里也覆盖「刚登录完门户自己跳回桌面」的那一次，两条来路共用同一个出口。
+     */
+    fun onPortalLanded(url: String?, fromHistory: Boolean = false) {
+        val target = fnEnterTarget ?: return
+        if (url.isNullOrBlank()) return
+        val portal = fnPortalHostOf(target) ?: return
+        val host = try { java.net.URI(url).host } catch (_: Throwable) { null } ?: return
+        if (!host.equals(portal, ignoreCase = true)) return
+
+        if (isFnLoginUrl(url)) {
+            if (fnLoginPageHold) return
+            fnLoginPageHold = true
+            fnEnterJumped = false
+            fnLog("enter: 门户落到登录页 -> 交给门户自己，程序不干预（等它自己跳回桌面）｜$url")
+            fnLog("  cookie 现状 → 门户 ${fnCookieDigest("https://$portal")}")
+            /* 撤掉 12s 兜底：用户还在输账号密码，这时候把他踢去服务页只会得到 403 */
+            fnEnterTimer.removeCallbacksAndMessages(null)
+            hideMask()
+            fnToast("请在门户完成飞牛登录，登录后自动进入")
+            return
+        }
+
+        /** 这一次是不是「门户自己从登录页切回桌面」——只有这种 pushState 才允许从历史回调里计时 */
+        val backFromLogin = fnLoginPageHold
+        if (backFromLogin) {
+            fnLoginPageHold = false
+            fnLog("enter: 已从登录页回到桌面（登录完成），${PORTAL_SETTLE_MS}ms 后进服务页")
+            /* 登录页期间遮罩是收起的，这里重新盖上，免得用户看着门户桌面被替换 */
+            showMask("登录成功，正在进入项目页…")
+        }
+        if (fnEnterJumped) return
+        /* ⚠ 关键时序（2026-12-08 三修）：从内网站点跳到门户时，WebView 在「门户文档刚提交、
+           前端 JS 才刚开始跑」的瞬间就会回调一次 doUpdateVisitedHistory —— 那时门户还没把
+           entry-token 写进 cookie。以前把这次回调当成「桌面已就绪」，800ms 后就把人拽去
+           home，票还没写 → 403 → 回门户 → 门户会话也被这一折腾判失效 → 弹登录页。
+           冷启动不暴露，是因为首个文档的这套回调时序不一样，恰好等到了真正加载完成。
+           现在的规矩：**只有 onPageFinished（真加载完）才起算 800ms**；
+           历史回调仅放行「登录页 → 桌面」那一次（SPA 登录只 pushState，不会再有 onPageFinished）。 */
+        if (fromHistory && !backFromLogin) {
+            fnLog("enter: 门户历史变更（尚未加载完），等 onPageFinished 再计时｜$url")
+            return
+        }
+        fnEnterJumped = true
+        fnLog("enter: 桌面已落地，等 ${PORTAL_SETTLE_MS}ms 让 token 落库后进服务页｜$url")
+        fnEnterTimer.postDelayed({
+            if (fnEnterTarget == target) enterService(target, "桌面已就绪")
+        }, PORTAL_SETTLE_MS)
+    }
+
+    /** 服务页落地：收掉遮罩（还在门户阶段就别收） */
+    fun onServicePageShown(url: String?) {
+        if (url.isNullOrBlank() || !url.startsWith("http")) return
+        if (fnEnterTarget != null) return
+        if (sameHost(url, currentBase)) {
+            fnLog("enter: 服务页已落地 -> 撤遮罩｜$url")
+            hideMask()
+        }
+    }
+
+    /** 取消「先桌面后项目页」（环境重配 / 退到后台 / 释放 / 转登录） */
+    private fun cancelPortalEnter() {
+        if (fnEnterTarget != null) fnLog("enter: 取消（目标 ${fnEnterTarget}）")
+        fnEnterTarget = null
+        fnEnterJumped = false
+        fnLoginPageHold = false
+        fnEnterTimer.removeCallbacksAndMessages(null)
+        hideMask()
+    }
+
+    /* ---------------- 遮罩：盖住门户桌面，顺便显示当前阶段 ----------------
+     * 单 WebView 方案下门户桌面是「真在眼前加载」的，必须挡住；
+     * 遮罩上的文字同时承担进度提示，卡在哪一步一眼能看出来。 */
+
+    private var maskView: TextView? = null
+
+    private fun showMask(msg: String) {
+        main.post {
+            try {
+                val c = rootContainer ?: return@post
+                val tv = maskView ?: TextView(app).apply {
+                    setTextColor(Color.rgb(96, 104, 114))
+                    textSize = 15f
+                    gravity = Gravity.CENTER
+                    setBackgroundColor(Color.rgb(238, 241, 244))   // 与页面底色一致，切换跳变最小
+                    isClickable = true                            // 挡住期间的一切点击
+                    isFocusable = false
+                }.also { maskView = it }
+                tv.text = msg
+                if (tv.parent !== c) {
+                    (tv.parent as? ViewGroup)?.removeView(tv)
+                    c.addView(tv, FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                }
+                tv.visibility = View.VISIBLE
+            } catch (_: Throwable) { }
+        }
+    }
+
+    private fun updateMask(msg: String) {
+        main.post { try { maskView?.text = msg } catch (_: Throwable) { } }
+    }
+
+    private fun hideMask() {
+        main.post { try { maskView?.visibility = View.GONE } catch (_: Throwable) { } }
+    }
+
+    /* ---------------- 为什么 App 不再自己写飞牛票据（2026-12-08 二修，别再改回去） ----------------
+     * 门户前端写票是 co.set('entry-token', e, { domain: '.' + location.host })，即
+     * Domain=.<fnid>.fnos.net，服务子域天然共享，**根本不需要 App 插手**。
+     * App 侧历史上做过两件事，两件都害过人：
+     *   · 往服务子域另写一份 host-only → 同名两条一起发出去，网关取到旧的那条 → 403；
+     *   · 用 Prefs 快照把门户那份 Domain 票覆盖成旧值（30 天 Max-Age）→ 门户自己也失效 → 弹登录页。
+     * 现在的分工：**门户是票的唯一作者**，App 只在页面落地时把现成的 cookie 抄进 Prefs 备查
+     * （persistFnCookies），任何写/删都不做。票失效的唯一处理路径是「回门户」。
+     */
+
+    /**
+     * 服务地址被 FN Connect 网关 403 拒绝（票失效 / 没票）。
+     * 处理顺序就是流程图那条：先补种 → 再回门户。**绝不主动跳登录页**：
+     * 门户要不要登录由门户自己决定，它落登录页时程序不干预（见 onPortalLanded）。
+     * 不改 currentBase —— 它是「该回哪个地址」的真相，门户只是临时借道。
      */
     private fun onFnNoPermission(failingUrl: String?) {
         val base = currentBase ?: return
         if (failingUrl.isNullOrBlank() || !sameHost(failingUrl, base)) return
-        fnNeedReturnAt = System.currentTimeMillis()
-        if (fnLoginFor != null) return                       // 登录流程已在进行，防 403 多次回调重复跳
-        if (System.currentTimeMillis() - fnReturnAt < 5000) return  // 刚跳回，给 cookie 生效留时间
-        /* 冷启动最常见的情况：会话 cookie 已经随进程丢了，但本地有副本 —— 先静默补种 + 重载一次，
-           能救回来就不打扰用户（只有副本也失效才退到登录页）。 */
-        if (!fnSeedRetried && seedFnCookies(base)) {
-            fnSeedRetried = true
-            fnToast("正在恢复飞牛登录状态…")
-            fnRedirect(base)
+        fnLog("403 on $failingUrl（base=$base, enterTried=$fnEnterTried）")
+        if (fnEnterTarget != null) return     // 「先过门户」流程正在跑，别叠
+        /* 刚跳回就 403：多半是 cookie 还没在 WebView 网络栈生效（登录成功后等 800ms 就过来了）。
+           不在这里立刻折腾，而是在这个 2.5 秒窗口结束时补一次重载 —— 那一轮若还 403，
+           fnReturnAt 已过期，会正常走下面的换票/登录流程，有终点不会打转。 */
+        val sinceReturn = System.currentTimeMillis() - fnReturnAt
+        if (sinceReturn < 2500) {
+            fnLog("403 落在刚跳回窗口内（${sinceReturn}ms），2.7s 后补一次重载")
+            fnToast("正在确认登录状态…")
+            main.postDelayed({
+                if (currentBase == base && System.currentTimeMillis() - fnReturnAt >= 2500) {
+                    fnLog("补一次重载（确认 cookie 是否已生效）")
+                    navigateTo(base)
+                }
+            }, 2700 - sinceReturn)
             return
         }
-        if (fnAutoTries >= 2) { fnToast("飞牛登录未生效，请在浏览器登录后重试"); return }
-        val portal = fnPortalHostOf(base) ?: return          // 非 fnos.net 域不处理
-        fnLoginFor = base
-        fnPortalHost = portal
-        fnLoginSeen = false
-        fnKeepLoginInjected = false
-        fnAutoTries++
-        fnTokenBefore = readFnToken(portal)                  // 基线：只有新 token 才算真正登录
-        fnRedirect("https://$portal/login")
-        fnToast("正在打开飞牛登录页，请登录后自动返回")
-        startFnPoll()
-    }
-
-    /**
-     * 轮询等待登录完成。判据二选一：
-     *  ① URL 离开 /login、进了飞牛桌面（host 变了或 path 不再是登录页）—— 用户最新口径主判据；
-     *  ② 出现新的 fnos-token cookie（与进入登录页时的基线不同）—— 兜底。
-     * 命中即跳回服务地址（走 navigateTo，重新按 origin 种 ha3d_session）。
-     */
-    private fun startFnPoll() {
-        if (fnPolling) return
-        fnPolling = true
-        fnPollRuns = 0
-        fnPoll.postDelayed(object : Runnable {
-            override fun run() {
-                if (!fnPolling || fnLoginFor == null) { fnPolling = false; return }
-                val portal = fnPortalHost
-                val cur = web?.url.orEmpty()
-                /* 判据①：URL 已经在门户主域、且不是登录页。
-                   门户是 SPA，登录成功后多靠 history 路由跳桌面、不一定再触发页面加载，
-                   所以不再要求「先见过 /login」（403 错误页在服务子域，host 比较已把它排除）。 */
-                val onDesktop = try {
-                    val u = java.net.URI(cur)
-                    u.host?.equals(portal, ignoreCase = true) == true && !u.path.orEmpty().contains("login")
-                } catch (_: Throwable) { false }
-                val token = if (portal != null) readFnToken(portal) else ""
-                val freshToken = token.isNotEmpty() && token != fnTokenBefore
-                if (onDesktop || freshToken) {
-                    val target = fnLoginFor ?: return
-                    fnLoginFor = null
-                    fnPolling = false
-                    fnReturnAt = System.currentTimeMillis()
-                    /* 先把刚拿到的登录 cookie 抄一份，再跳回——
-                       否则关掉 App 后这枚会话 cookie 又没了 */
-                    portal?.let { persistFnCookiesForPortal(it, target) }
-                    fnToast("飞牛登录成功，正在返回…")
-                    navigateTo(target, reseedFn = false)
-                    return
-                }
-                /* 判据②（兜底）：门户把登录态放在自己那边（前端存储 / 别的 host）时，
-                   URL 和 cookie 都拿不到信号 —— 直接拿当前 cookie 敲一次服务地址最实在。
-                   间隔 2 秒，后台线程做，200/3xx 立刻跳回，403 继续等。 */
-                if ((++fnPollRuns % 2) == 0 && !fnProbing) {
-                    val target = fnLoginFor
-                    if (target != null) {
-                        fnProbing = true
-                        Thread {
-                            val ok = probeService(target)
-                            main.post {
-                                fnProbing = false
-                                if (ok && fnLoginFor != null) {
-                                    val t2 = fnLoginFor ?: return@post
-                                    fnLoginFor = null
-                                    fnPolling = false
-                                    fnReturnAt = System.currentTimeMillis()
-                                    fnPortalHost?.let { persistFnCookiesForPortal(it, t2) }
-                                    fnToast("飞牛登录成功，正在返回…")
-                                    navigateTo(t2, reseedFn = false)
-                                }
-                            }
-                        }.apply { isDaemon = true }.start()
-                    }
-                }
-                if (fnPollRuns >= 300) {                    // 5 分钟没等到：有 cookie 就硬跳一次试试
-                    fnPolling = false
-                    val target = fnLoginFor
-                    fnLoginFor = null
-                    if (target != null && (portal == null || readFnToken(portal).isNotEmpty())) {
-                        fnReturnAt = System.currentTimeMillis()
-                        navigateTo(target, reseedFn = false)
-                    } else {
-                        fnToast("等待登录超时，请重试")
-                    }
-                    return
-                }
-                fnPoll.postDelayed(this, 1000)
+        val portal = fnPortalHostOf(base)
+        fnLog("  cookie 现状 → 服务 ${fnCookieDigest(base)}${if (portal != null) "｜门户 ${fnCookieDigest("https://$portal")}" else ""}")
+        /* 流程图口径：外网 token 失效 → 先回门户确认，绝不越过门户直接弹登录页。
+              门户桌面能起来 → 换票后 onPortalLanded 自动跳回 home；
+              门户自己落到登录页 → 程序不干预，用户自己登录，登录完门户回桌面 → 自动进 home。 */
+        if (portal != null && !sameHost(base, "https://$portal")) {
+            if (fnEnterTried >= MAX_PORTAL_ROUNDS) {
+                /* 门户桌面能起来、服务页却始终 403：这不是票的问题，再绕一万次也一样。
+                   把用户停在门户桌面（不是 403 空白页），并允许下一轮重新计数，
+                   免得留下「点什么都没反应」的死状态。 */
+                fnLog("403 反复出现（已回门户 ${fnEnterTried} 次），停在门户交给人")
+                fnToast("飞牛网关拒绝访问，已停留在门户")
+                fnEnterTried = 0
+                fnEnterJumped = false
+                fnLoginPageHold = false
+                /* 必须撤遮罩：此刻遮罩还盖着「正在进入项目页…」，不撤的话门户桌面被挡住、
+                   又因为 isClickable=true 点不到任何东西，表现就是「点什么都没反应」。 */
+                hideMask()
+                web?.loadUrl("https://$portal")
+                return
             }
-        }, 1000)
-    }
-
-    /** 最近一次被网关 403 的时间：用于「用户在门户里手动登录完」也能自动回跳 */
-    private var fnNeedReturnAt = 0L
-
-    /**
-     * 门户页落地时调：如果刚被 403 拦过、现在门户上已经有登录态、且当前目标就是该门户下的服务，
-     * 说明登录已完成（不管是走我们的自动跳转，还是用户自己在门户里登的），直接回服务页。
-     * 只在「最近 15 分钟被 403 过」时生效，避免用户主动逛门户被拽走。
-     */
-    fun tryAutoReturnFromPortal(url: String?) {
-        if (url.isNullOrBlank()) return
-        val target = currentBase ?: return
-        val portal = fnPortalHostOf(target) ?: return
-        if (url.contains("/login", ignoreCase = true)) return
-        if (fnLoginFor != null) return                    // 登录流程已接管
-        if (fnNeedReturnAt == 0L) return
-        if (System.currentTimeMillis() - fnNeedReturnAt > 15 * 60_000L) return
-        val host = try { java.net.URI(url).host } catch (_: Throwable) { null } ?: return
-        if (!host.equals(portal, ignoreCase = true)) return
-        val token = readFnToken(portal)
-        if (token.isEmpty() || token == "undefined") return
-        fnNeedReturnAt = 0L
-        persistFnCookiesForPortal(portal, target)
-        fnToast("已登录飞牛，正在返回…")
-        navigateTo(target, reseedFn = false)
-    }
-
-    /** 本次是否已有一个探测请求在飞行中（避免每 tick 都开线程） */
-    private var fnProbing = false
-
-    /**
-     * 用当前 WebView 的 cookie 直接探一次服务地址。
-     * 为什么需要：门户登录成功后可能只改前端路由、或把登录态存在自己的存储里，
-     * WebView 侧既读不到 URL 变化也读不到新 cookie（旧基线又让「值没变」不算数），
-     * 结果就是「登录成功了、人却卡在门户页」。直接问一次网关最实在。
-     */
-    private fun probeService(url: String): Boolean {
-        if (url.isBlank()) return false
-        return try {
-            val cookie = try { CookieManager.getInstance().getCookie(url) } catch (_: Throwable) { null }
-            if (cookie.isNullOrBlank()) return false
-            val conn = java.net.URL(url).openConnection() as java.net.HttpURLConnection
-            conn.connectTimeout = 4000
-            conn.readTimeout = 4000
-            conn.instanceFollowRedirects = false
-            conn.requestMethod = "GET"
-            conn.setRequestProperty("Cookie", cookie)
-            conn.setRequestProperty("User-Agent", web?.settings?.userAgentString ?: "Mozilla/5.0")
-            val code = conn.responseCode
-            try { conn.inputStream?.close() } catch (_: Throwable) { }
-            try { conn.errorStream?.close() } catch (_: Throwable) { }
-            conn.disconnect()
-            code in 200..399 && code != 403
-        } catch (_: Throwable) { false }
-    }
-
-    /** /login 页真正加载完成：放开「进入桌面」判定（403 错误页的 onPageFinished 不算） */
-    fun markFnLoginSeen(url: String?) {
-        if (fnLoginFor == null || url.isNullOrBlank()) return
-        val portal = fnPortalHost ?: return
-        try {
-            val u = java.net.URI(url)
-            if (u.host?.equals(portal, ignoreCase = true) == true) fnLoginSeen = true
-        } catch (_: Throwable) { }
-    }
-
-    /**
-     * 用户在飞牛登录页主动返回到服务页（放弃登录）：清掉登录态，poll 自然停。
-     * ⚠ 必须等 fnLoginSeen=true（真的进过 /login 页）才认：
-     *   403 错误页加载完成时也会走 onPageFinished，url 正是服务地址（与 currentBase 同 host），
-     *   若那时就清流程，会把刚启动的登录守望 / 轮询一并停掉——
-     *   表现就是「登录页能开、能登录成功，但进了飞牛桌面没人跳回项目页」。
-     */
-    fun cancelFnLoginIfBack(url: String?) {
-        if (fnLoginFor == null || url.isNullOrBlank()) return
-        if (!fnLoginSeen) return          // 403 错误页的 onPageFinished 不算「放弃登录」
-        if (sameHost(url, currentBase)) {
-            fnLoginFor = null
-            fnPolling = false
+            fnEnterTried++
+            fnLog("403 -> 回门户确认（round ${fnEnterTried}/${MAX_PORTAL_ROUNDS}）")
+            startPortalThenEnter(base, portal)
+            return
         }
-    }
-
-    private fun stopFnPoll() {
-        fnLoginFor = null
-        fnPolling = false
-        fnPoll.removeCallbacksAndMessages(null)
-        main.removeCallbacks(fnRedirectTask)
-        fnRedirectPending = false
+        fnLog("403 但地址不在飞牛子域，无从处理：$failingUrl")
     }
 
     /**
@@ -618,40 +736,12 @@ object Shell {
         }
     }
 
-    /**
-     * 预热：先造一个离屏 WebView 把 Chromium 动态库加载掉（模板 1x1 空白页）。
-     * 真 WebView 创建时不必再等库加载，首屏能提前 30~80ms。
-     * 预热实例在真 WebView 建好后立刻销毁——renderer 进程是共享的，库不会因此卸载。
-     */
-    private fun warmUp() {
-        if (warmup != null) return
-        try {
-            val v = WebView(app)
-            applyRendererPolicy(v)          // 进程里第一个 WebView，正好用来设策略
-            v.settings.javaScriptEnabled = true
-            v.setBackgroundColor(Color.rgb(238, 241, 244))
-            v.loadDataWithBaseURL(
-                null,
-                "<html><body style=\"margin:0;background:#eef1f4\"></body></html>",
-                "text/html", "utf-8", null,
-            )
-            warmup = v
-        } catch (_: Throwable) {
-            /* 预热失败无所谓，只是没省下那几十毫秒 */
-        }
-    }
-
-    private fun releaseWarmup() {
-        try { warmup?.destroy() } catch (_: Throwable) { }
-        warmup = null
-    }
-
     /* ---------------- WebView 创建 / 挂载 ---------------- */
 
     private fun ensure(): WebView {
         web?.let { return it }
         val v = WebView(app)
-        applyRendererPolicy(v)      // 预热失败时的兜底：这是进程里第一个 WebView
+        applyRendererPolicy(v)      // 进程里唯一的 WebView，创建后立刻设渲染优先级
         v.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
@@ -675,9 +765,6 @@ object Shell {
         v.webChromeClient = WebChromeClient()
         v.webViewClient = Client()
         web = v
-        /* 预热实例延后释放：某些老 WebView 在「同进程还有活实例时 destroy 另一个」
-           会出错，等新实例稳定下来再收，代价只是多占几十毫秒内存。 */
-        main.postDelayed({ releaseWarmup() }, 800)
         return v
     }
 
@@ -689,8 +776,13 @@ object Shell {
     fun attach(activity: Activity): WebView {
         val v = ensure()
         hostRef = WeakReference(activity)
+        /* 根容器只装显示层 WebView；遮罩/提示按需 add 在上面，不占索引 */
+        val container = FrameLayout(activity)
         (v.parent as? ViewGroup)?.removeView(v)
-        activity.setContentView(v)
+        container.addView(v, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        rootContainer = container
+        activity.setContentView(container)
         v.onResume()
         applyPageScaleGuard(v)
         return v
@@ -698,15 +790,16 @@ object Shell {
 
     /** 只脱离窗口，不 destroy（下次 attach 复用同一实例） */
     fun detach() {
-        val v = web ?: return
-        (v.parent as? ViewGroup)?.removeView(v)
+        cancelPortalEnter()     // 页面不在窗口上了：断开「先桌面后项目页」流程，遮罩也收掉
+        rootContainer?.let { (it.parent as? ViewGroup)?.removeView(it) }
+        rootContainer = null
         hostRef = null
     }
 
     /** 真释放（内存极紧时兜底）：销毁后下次 ensure() 会重建。
      *  渲染过的页面随实例一起没了，断网分水岭回到「启动阶段」。 */
     fun release() {
-        stopFnPoll()
+        cancelPortalEnter()
         detach()
         try { web?.destroy() } catch (_: Throwable) { }
         web = null
@@ -745,14 +838,28 @@ object Shell {
         recheckPending = false
         lastInHome = NetEnv.inHome(app)   // 更新环境基线，作为下次 WiFi 切换的对比依据
         /* 环境重配 = 一次全新的加载上下文。必须清掉上一轮飞牛登录流程残留的所有进程内标记，
-           否则内网→外网热切换时，onFnNoPermission 的守卫（fnLoginFor/fnReturnAt/
-           fnAutoTries/fnSeedRetried）会误判「登录流程还在进行 / 刚跳回 / 重试已耗尽」，
-           直接 return，停在 403 页再也不跳登录——杀进程能好正是因为这里被清零了。 */
+           否则内网→外网热切换时，onFnNoPermission 的守卫（fnReturnAt/
+           fnEnterTried）会误判「刚跳回 / 重试已耗尽」而直接 return，停在 403 页不再救场。 */
         resetFnLoginState()
         val target = resolveTarget()
+        fnLog("load: force=$force inHome=$lastInHome target=$target（当前 ${currentBase}）")
         ensure()   // 保证 navigateTo 里 web 非空
-        if (force || target != currentBase) {
-            navigateTo(target)
+        val portal = fnPortalHostOf(target)
+        val targetIsPortal = portal != null && sameHost(target, "https://$portal")
+        when {
+            /* 外网飞牛服务子域：一律先过一遍门户桌面（流程图：内网切外网 / 从后台唤醒都走这里）。
+               门户没被踢去登录页 → 800ms → home；被踢去登录页 → 交给门户，用户登录完自动接上。
+               短时间内的连续回前台不重复走，否则切出去看一眼回来就重载一次 3D 场景。 */
+            portal != null && !targetIsPortal -> {
+                val sameAsNow = sameHost(target, currentBase)
+                val sinceEnter = System.currentTimeMillis() - fnEnteredAt
+                if (sameAsNow && fnEnterTarget == null && sinceEnter in 0 until RESUME_REENTER_COOLDOWN_MS) {
+                    fnLog("resume: ${sinceEnter}ms 前刚进过服务页，本次不重走门户")
+                } else {
+                    startPortalThenEnter(target, portal)
+                }
+            }
+            force || target != currentBase -> navigateTo(target)
         }
     }
 
@@ -762,15 +869,10 @@ object Shell {
      * 注意：不能在「登录成功跳回」里调用（那是 navigateTo，不走 loadConfigured）。
      */
     private fun resetFnLoginState() {
-        stopFnPoll()
-        fnAutoTries = 0
-        fnSeedRetried = false
+        cancelPortalEnter()       // 环境重配时打断上一轮「先桌面后项目页」，旧回调不能再拽页面
+        fnEnterTried = 0
+        fnLoginPageHold = false
         fnReturnAt = 0L
-        fnNeedReturnAt = 0L
-        fnTokenBefore = ""
-        fnPortalHost = null
-        fnLoginSeen = false
-        fnKeepLoginInjected = false
     }
 
     /**
@@ -784,21 +886,15 @@ object Shell {
 
     /**
      * 真正发起一次导航：预置登录 cookie + loadUrl，并同步 currentBase。
-     * 所有地址切换（首屏、WiFi 切换、网络恢复）都走这里，保证 cookie 按新 origin 重种。
+     * 所有地址切换（首屏、WiFi 切换、网络恢复、登录跳回）都走这里。
+     * 飞牛票据在这里**不预置**（2026-12-08 定稿）：票由门户独家写，App 一行都不写，
+     * 理由见「为什么 App 不再自己写飞牛票据」。
      */
-    /**
-     * @param reseedFn 是否用 Prefs 里的飞牛 cookie 副本重种。
-     *   冷启动 / 内外网切换 / 重试 → true（会话 cookie 已随进程丢失，靠副本恢复）；
-     *   飞牛「登录成功跳回」→ false（此时 WebView 里已经有刚拿到的新 fnos-token，
-     *   绝不能再用可能过期的 Prefs 副本覆盖它——否则刚登录成功就被打回未登录；
-     *   新 token 会在跳回页 onPageFinished → persistFnCookiesOf 时写回 Prefs）。
-     */
-    private fun navigateTo(url: String, reseedFn: Boolean = true) {
+    private fun navigateTo(url: String) {
         currentBase = url
         /* 首屏 document 导航带不了 header，靠预置的 cookie 让服务端 guard 直接放行 */
         seedAuthCookie(url)
-        /* 飞牛网关的登录态：会话 cookie 冷启动必丢，用本地副本按 30 天重种 */
-        if (reseedFn) seedFnCookies(url)
+        /* 飞牛网关票据不预置（2026-12-08 二修）：门户/网关自己轮转，App 补种只会顶掉新票 */
         web?.loadUrl(url)
     }
 
@@ -889,12 +985,6 @@ object Shell {
 
     private class Client : WebViewClient() {
 
-        /* 登录页文档一开始就注入「保持登录」：等 onPageFinished 时门户前端可能已经用旧状态挂载完了 */
-        override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
-            super.onPageStarted(view, url, favicon)
-            Shell.onFnLoginPageReady(url)
-        }
-
         override fun onPageFinished(view: WebView?, url: String?) {
             if (view == null) return
             injectSafeTop(view)
@@ -906,11 +996,10 @@ object Shell {
                    只在 onPause 抄会漏掉「页面正常但 App 被系统杀掉」的情况 */
                 Shell.persistFnCookiesOf(url)
             }
-            /* FN 登录流程：/login 落地放开桌面判定；按返回键回服务页则结束流程 */
-            Shell.markFnLoginSeen(url)
-            Shell.onFnLoginPageReady(url)
-            Shell.tryAutoReturnFromPortal(url)
-            Shell.cancelFnLoginIfBack(url)
+            /* 门户落地推进：停在桌面 → 800ms 后进服务页；落到登录页 → 完全交给门户自己，
+               用户登录完门户跳回桌面时这里会再进来一次，自动接上。 */
+            Shell.onPortalLanded(url)           // 真加载完：唯一允许起算 800ms 的入口
+            Shell.onServicePageShown(url)       // 服务页落地：收掉遮罩
         }
 
         /**
@@ -960,6 +1049,18 @@ object Shell {
         /* 内网常用自签 HTTPS 证书：私有壳 App 直接放行（只影响本 WebView） */
         override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: android.net.http.SslError?) {
             handler?.proceed()
+        }
+
+        /**
+         * 门户是 SPA：登录成功后通常只 history.pushState 换路由、不发新文档请求，
+         * 那样 onPageFinished 不会触发，「登录完成」就没人接上，用户会停在桌面。
+         * doUpdateVisitedHistory 在 pushState/replaceState 时也会回调，正好补这个缺口。
+         * 传进去的 url 不是门户主域时 onPortalLanded 自己会忽略，不会误碰服务页。
+         */
+        override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+            super.doUpdateVisitedHistory(view, url, isReload)
+            if (url.isNullOrBlank()) return
+            Shell.onPortalLanded(url, fromHistory = true)
         }
 
         override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
@@ -1155,14 +1256,6 @@ object Shell {
         fun logout() {
             Shell.clearAuth()
         }
-
-        /** 飞牛登录页注入的守望脚本回调：出现了新的 fnos-token → 立刻回跳服务页。
-         *  为什么不用轮询等：门户是 SPA，登录成功后可能只写 cookie、不改 URL，
-         *  轮询靠 1 秒采样 + 值比对容易错过，页面侧自己报最准。 */
-        @JavascriptInterface
-        fun fnLoggedIn() {
-            Shell.onFnLoggedInFromJs()
-        }
     }
 
     /* ---------------- 安全区注入 ---------------- */
@@ -1231,6 +1324,23 @@ object Shell {
                 else -> "0"
             }
             appendLine("资源缓存：$n 个 / $size")
+            /* 飞牛登录凭据诊断（只列名、不列值）：真机抓包证实网关票据叫 entry-token，
+               osrt/osst 疑似 refresh/session token（仅门户主域有）。看本地副本存了哪些名即可判断。 */
+            val portal = currentBase?.let { fnPortalHostOf(it) }
+                ?: Prefs.remote(app).let { if (it.isNotBlank()) fnPortalHostOf(it) else null }
+            val cookieNames = if (portal != null) {
+                (Prefs.fnCookie(app, portal) ?: "").split(";")
+                    .map { it.substringBefore("=").trim() }.filter { it.isNotEmpty() }
+            } else emptyList()
+            appendLine("飞牛凭据：${if (portal == null) "非飞牛域名" else if (cookieNames.isEmpty()) "无本地副本" else cookieNames.joinToString(", ")}")
+            /* 实时候（内存 CookieManager）：门户主域与服务子域各有多少位的 entry-token。
+               两个数一样且都非零 = 两域一致；服务子域为 0 = 跳过去必 403（就是「又要登录」）。 */
+            if (portal != null) {
+                val pt = readFnToken(portal)
+                val st = currentBase?.let { readFnToken(it) }.orEmpty()
+                appendLine("门户票：${if (pt.isEmpty()) "无" else "${pt.length} 位"}")
+                appendLine("服务票：${if (st.isEmpty()) "无" else "${st.length} 位"}${if (st.isNotEmpty() && st == pt) "（与门户一致）" else ""}")
+            }
         }.trim()
     }
 }

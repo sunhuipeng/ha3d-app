@@ -17,7 +17,6 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.Bundle
 import android.text.InputType
-import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
@@ -53,10 +52,6 @@ class SettingsActivity : Activity() {
         fun label(t: String) = TextView(this).apply {
             text = t; textSize = 13f; setTextColor(Color.rgb(100, 115, 135))
             setPadding(0, (12 * d).toInt(), 0, (6 * d).toInt())
-        }
-        fun hintText(t: String) = TextView(this).apply {
-            text = t; textSize = 11f; setTextColor(Color.rgb(150, 160, 175))
-            setPadding(0, (2 * d).toInt(), 0, 0)
         }
 
         /* 内网地址：一行一个；下面下拉框选定在家时用哪个 */

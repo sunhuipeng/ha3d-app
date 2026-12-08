@@ -20,6 +20,7 @@ object Prefs {
     private const val K_HOME_SSIDS = "home_ssids"
     private const val K_NETWORK_MODE = "network_mode"
     private const val K_FN_COOKIES = "fn_cookies"
+    private const val K_FN_RESIDUE_CLEANED = "fn_residue_cleaned"
 
     /**
      * 登录 token（服务端 session id）。存在原生层、不依赖 WebView cookie，
@@ -43,10 +44,10 @@ object Prefs {
     /**
      * 飞牛门户（<fnid>.fnos.net）登录会话 cookie 的原生副本，按 host 存整串。
      *
-     * 为什么要自己抄一份：飞牛门户写 fnos-token 用的是 `expires: void 0`——**会话 cookie**，
-     * 没有 Max-Age/Expires，WebView 进程一退就丢（2026-12-08 用网关沙盒复现：会话 cookie
-     * 重开必 403、同场景换成带 Max-Age 的持久 cookie 则正常）。这就是「每次退出 App 都要
-     * 重登飞牛」的根因。登录成功后抄一份到这里，下次导航前由 Shell.seedFnCookies 重种。
+     * 2026-12-08 定稿：这里**只读不写、只作诊断**。早期版本用它「冷启动重种」，
+     * 实测会把门户刚下发的新票覆盖成旧值（或落成第二条同名 cookie），正是
+     * 「登录完又被弹回登录页 / 切一次网就要重登」的根因，重种逻辑已全部删除。
+     * 登录态的唯一真相是 WebView 自己的 cookie store（onPause 已 flush 落盘）。
      *
      * 只落应用私有目录：等同于登录凭据，不能外泄。
      */
@@ -75,15 +76,20 @@ object Prefs {
         sp.edit().putString(K_FN_COOKIES, obj.toString()).apply()
     }
 
-    fun clearFnCookie(ctx: Context, host: String) {
-        val sp = ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
-        val obj = try {
-            org.json.JSONObject(sp.getString(K_FN_COOKIES, "{}") ?: "{}")
-        } catch (_: Throwable) {
-            return
-        }
-        obj.remove(host)
-        sp.edit().putString(K_FN_COOKIES, obj.toString()).apply()
+    /**
+     * 历史重复 cookie 是否已清理过（一次性迁移标记）。
+     * 2026-12-08 之前的老版本会把整串登录态以 Domain=.<fnid>.fnos.net + 30 天有效期的形式
+     * 种回门户域，于是 ost/osrt/language/ha3d_session 每个名字都存在两份（服务端 host-only 一份、
+     * 我们种的 Domain 一份，且我们那份是旧值）。服务端取到旧的就是「未登录」。
+     * 那批副本带 30 天有效期，不会自己消失，必须主动清一次。
+     */
+    fun fnResidueCleaned(ctx: Context): Boolean =
+        ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+            .getBoolean(K_FN_RESIDUE_CLEANED, false)
+
+    fun setFnResidueCleaned(ctx: Context) {
+        ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(K_FN_RESIDUE_CLEANED, true).apply()
     }
 
     /** 清空全部飞牛 Cookie 原生副本（设置页「清除所有 Cookie」用：验证从零登录流程） */
