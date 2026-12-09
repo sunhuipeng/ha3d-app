@@ -35,7 +35,7 @@ object Config {
     const val SHOW_STATUS_BAR = true
 
     /** 错误页状态下网络恢复后自动重试的防抖毫秒数 */
-    const val RECHECK_DEBOUNCE_MS = 800L
+    const val RECHECK_DEBOUNCE_MS = 100L
 
     /* ---------------- WebView 生命周期 / 缓存（见 Shell.kt、WebCache.kt） ---------------- */
 
